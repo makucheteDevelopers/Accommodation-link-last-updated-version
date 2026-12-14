@@ -1,0 +1,1 @@
+# Accommodation-link-last-updated-version
