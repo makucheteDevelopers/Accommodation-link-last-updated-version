@@ -1,0 +1,6 @@
+Flask>=3.0
+Pillow>=10.1
+gunicorn>=21
+# optional: face *detection* hint for admins (app works without it)
+# opencv-python-headless
+# numpy
