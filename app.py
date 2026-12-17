@@ -10,11 +10,15 @@ Environment variables
                   otherwise data and uploads are wiped on every deploy.
   COOKIE_SECURE   set to 1 to mark the session cookie Secure (turned on automatically when RENDER is set)
   TRUST_PROXY     set to 1 when behind a reverse proxy so client IPs (rate limits) are correct
+  BACKUP_KEEP     how many daily database backups to keep in DATA_DIR/backups (default 7)
+  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, SMTP_TLS
+                  optional email sending (password reset, tenant alerts, "still available?" reminders)
 Admin login: admin@accommodationlink.co.zw
 """
-import os, sqlite3, secrets, string, re, time, json, hmac, urllib.parse
+import os, sqlite3, secrets, string, re, time, json, hmac, urllib.parse, smtplib, threading
 from functools import wraps
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from flask import (Flask, request, session, redirect, url_for, render_template_string,
                    flash, g, send_from_directory, abort, jsonify, Response)
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -39,6 +43,11 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 ALLOWED_EXT = {"png", "jpg", "jpeg", "webp", "pdf"}
 IS_PROD = bool(os.environ.get("RENDER") or os.environ.get("COOKIE_SECURE") == "1")
 DEFAULT_ADMIN_PW = "Admin@123"
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+
+
+def utcnow_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _load_secret():
@@ -161,6 +170,8 @@ def init_db():
             "developer_whatsapp": "263771234567",
             "developer_email": "info@accommodationlink.co.zw",
             "auto_face_match_enabled": "1",
+            "free_trial_days": "14",      # first listing free for this many days (0 = off)
+            "confirm_days": "14",         # owners must re-confirm "still available" this often
         }
         for k, v in defaults.items():
             if not d.execute("SELECT 1 FROM settings WHERE key=?", (k,)).fetchone():
@@ -174,6 +185,15 @@ def init_db():
         ensure_column(d, "listings", "admin_note", "TEXT")
         ensure_column(d, "listings", "subscription_id", "INTEGER")
         ensure_column(d, "transport_requests", "token", "TEXT")
+        ensure_column(d, "listings", "last_confirmed", "TEXT")
+        ensure_column(d, "listings", "reminded", "INTEGER DEFAULT 0")
+        ensure_column(d, "listings", "free_days", "INTEGER")
+        ensure_column(d, "listings", "featured_until", "TEXT")
+        ensure_column(d, "payments", "purpose", "TEXT")
+        ensure_column(d, "users", "reset_token", "TEXT")
+        ensure_column(d, "users", "reset_expires", "TEXT")
+        create_extra_tables(d)
+        d.execute("UPDATE listings SET last_confirmed=COALESCE(last_confirmed, created_at) WHERE last_confirmed IS NULL")
         d.executescript("""
         CREATE INDEX IF NOT EXISTS ix_listings_browse ON listings(status, category, city);
         CREATE INDEX IF NOT EXISTS ix_listings_user ON listings(user_id);
@@ -188,6 +208,36 @@ def init_db():
         d.execute("INSERT INTO settings(key,value) VALUES('schema_version','3') "
                   "ON CONFLICT(key) DO UPDATE SET value='3'")
         d.commit()
+
+
+def create_extra_tables(d):
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS boost_plans(id INTEGER PRIMARY KEY AUTOINCREMENT,
+      label TEXT NOT NULL, days INTEGER NOT NULL, price_usd REAL NOT NULL, active INTEGER DEFAULT 1);
+    CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY AUTOINCREMENT,
+      token TEXT UNIQUE NOT NULL, name TEXT, phone TEXT, email TEXT,
+      city TEXT, category TEXT, max_price REAL, currency TEXT, min_rooms INTEGER,
+      active INTEGER DEFAULT 1, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS alert_matches(id INTEGER PRIMARY KEY AUTOINCREMENT,
+      alert_id INTEGER REFERENCES alerts(id) ON DELETE CASCADE, listing_id INTEGER,
+      notified INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(alert_id, listing_id));
+    CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT,
+      conversation_id INTEGER UNIQUE, listing_id INTEGER, owner_id INTEGER,
+      reviewer_name TEXT, rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5),
+      viewed INTEGER DEFAULT 0, comment TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS search_log(id INTEGER PRIMARY KEY AUTOINCREMENT,
+      city TEXT, category TEXT, max_price REAL, results INTEGER,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE INDEX IF NOT EXISTS ix_reviews_listing ON reviews(listing_id);
+    CREATE INDEX IF NOT EXISTS ix_reviews_owner ON reviews(owner_id);
+    CREATE INDEX IF NOT EXISTS ix_alerts_active ON alerts(active, city);
+    CREATE INDEX IF NOT EXISTS ix_search_created ON search_log(created_at);
+    """)
+    if not d.execute("SELECT 1 FROM boost_plans").fetchone():
+        for label, days, price in [("7 days", 7, 2.0), ("30 days", 30, 6.0)]:
+            d.execute("INSERT INTO boost_plans(label,days,price_usd) VALUES(?,?,?)", (label, days, price))
+    d.commit()
 
 
 def create_core_tables(d):
@@ -451,8 +501,31 @@ def save_upload(file, prefix, images_only=False, watermark=False):
         print("Upload rejected (not a valid image):", e)
         if os.path.exists(path): os.remove(path)
         return None
-    if watermark: watermark_image(path, get_setting("watermark_text", "Accommodation Link"))
+    if watermark:
+        watermark_image(path, get_setting("watermark_text", "Accommodation Link"))
+        make_thumb(name)
     return name
+
+def thumb_name(url):
+    return "th_" + os.path.splitext(url)[0] + ".jpg"
+
+def make_thumb(url):
+    """Small JPEG for listing cards (the full 2000px photo made mobile browsing slow)."""
+    try:
+        src = os.path.join(UPLOAD_DIR, url)
+        img = ImageOps.exif_transpose(Image.open(src)).convert("RGB")
+        img.thumbnail((520, 520))
+        img.save(os.path.join(UPLOAD_DIR, thumb_name(url)), "JPEG", quality=78, optimize=True)
+        return True
+    except Exception as e:
+        print("Thumbnail failed:", e); return False
+
+def best_photo(url):
+    """Thumbnail filename if it exists (created on the fly for old photos), else the original."""
+    t = thumb_name(url)
+    if os.path.exists(os.path.join(UPLOAD_DIR, t)): return t
+    if os.path.exists(os.path.join(UPLOAD_DIR, url)) and not url.endswith(".pdf") and make_thumb(url): return t
+    return url
 
 def discard_files(names):
     for n in names or []:
@@ -468,6 +541,10 @@ def _can_view_upload(name):
     (IDs, selfies, deeds, licences, payment proofs) is visible only to admins and the owner."""
     u = current_user()
     ph = q("SELECT l.user_id, l.status FROM listing_photos p JOIN listings l ON l.id=p.listing_id WHERE p.url=?", (name,), one=True)
+    if not ph and name.startswith("th_") and name.endswith(".jpg"):     # thumbnail of a listing photo
+        stem = name[3:-4]
+        for r in q("SELECT l.user_id, l.status, p.url FROM listing_photos p JOIN listings l ON l.id=p.listing_id WHERE p.url LIKE ?", (stem + ".%",)):
+            if os.path.splitext(r["url"])[0] == stem: ph = r; break
     if ph:
         if ph["status"] in ("active", "expired", "closed"): return True, False
         return bool(u and (u["id"] == ph["user_id"] or u["role"] == "admin")), True
@@ -571,6 +648,64 @@ def tel_number(phone):
     elif not p.startswith("+"): p = "+" + p
     return p
 
+def make_backup():
+    """Consistent copy of the SQLite DB using SQLite's online-backup API; prunes old copies."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    name = "al_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + ".db"
+    path = os.path.join(BACKUP_DIR, name)
+    src, dst = sqlite3.connect(DB_PATH), sqlite3.connect(path)
+    try: src.backup(dst)
+    finally: dst.close(); src.close()
+    keep = pint(os.environ.get("BACKUP_KEEP"), 1, 365) or 7
+    files = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("al_") and f.endswith(".db"))
+    for old in files[:-keep]:
+        try: os.remove(os.path.join(BACKUP_DIR, old))
+        except OSError: pass
+    return name
+
+def list_backups():
+    if not os.path.isdir(BACKUP_DIR): return []
+    out = []
+    for f in sorted(os.listdir(BACKUP_DIR), reverse=True):
+        if f.startswith("al_") and f.endswith(".db"):
+            out.append({"name": f, "size_kb": os.path.getsize(os.path.join(BACKUP_DIR, f)) // 1024})
+    return out
+
+_last_backup_check = 0
+def maybe_backup():
+    global _last_backup_check
+    now = time.time()
+    if now - _last_backup_check < 3600: return
+    _last_backup_check = now
+    files = [os.path.join(BACKUP_DIR, f) for f in (os.listdir(BACKUP_DIR) if os.path.isdir(BACKUP_DIR) else [])
+             if f.startswith("al_") and f.endswith(".db")]
+    newest = max((os.path.getmtime(f) for f in files), default=0)
+    if now - newest > 86400:
+        def _run():
+            try: make_backup()
+            except Exception as e: print("Backup failed:", e)
+        threading.Thread(target=_run, daemon=True).start()
+
+def smtp_configured():
+    return bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_FROM"))
+
+def send_email(to, subject, body):
+    """Queues an email in a background thread. Returns False if SMTP isn't configured."""
+    if not smtp_configured() or not to: return False
+    def _send():
+        try:
+            msg = EmailMessage()
+            msg["From"], msg["To"], msg["Subject"] = os.environ["SMTP_FROM"], to, subject
+            msg.set_content(body)
+            with smtplib.SMTP(os.environ["SMTP_HOST"], int(os.environ.get("SMTP_PORT", "587")), timeout=15) as s:
+                if os.environ.get("SMTP_TLS", "1") == "1": s.starttls()
+                if os.environ.get("SMTP_USER"): s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASSWORD", ""))
+                s.send_message(msg)
+        except Exception as e:
+            print("Email failed:", e)
+    threading.Thread(target=_send, daemon=True).start()
+    return True
+
 _last_expiry = 0
 def expire_old_listings(force=False):
     global _last_expiry
@@ -579,8 +714,23 @@ def expire_old_listings(force=False):
     _last_expiry = now
     try:
         # both sides are SQLite UTC strings (original compared UTC against local time)
-        ex("UPDATE listings SET status='expired' WHERE status IN ('active','closed') "
+        ex("UPDATE listings SET status='expired' WHERE status IN ('active','closed','stale') "
            "AND expires_at IS NOT NULL AND expires_at != '' AND expires_at < datetime('now')")
+        # boosts that ran out
+        ex("UPDATE listings SET is_featured=0, featured_until=NULL WHERE is_featured=1 "
+           "AND featured_until IS NOT NULL AND featured_until < datetime('now')")
+        # "still available?" check: hide listings whose owner hasn't confirmed recently
+        cd = pint(get_setting("confirm_days", "14"), 1, 365) or 14
+        ex("UPDATE listings SET status='stale' WHERE status='active' AND last_confirmed IS NOT NULL "
+           "AND last_confirmed < datetime('now', ?)", (f"-{cd} days",))
+        if smtp_configured():
+            due = q("SELECT l.id, l.title, u.email FROM listings l JOIN users u ON u.id=l.user_id WHERE l.status='active' "
+                    "AND l.reminded=0 AND l.last_confirmed < datetime('now', ?)", (f"-{max(1, cd - 4)} days",))
+            for r in due:
+                send_email(r["email"], "Is your listing still available?",
+                           f"Your listing \"{r['title']}\" on Accommodation Link will be hidden in a few days unless you confirm "
+                           f"it is still available. Log in and press Confirm on your dashboard.")
+                ex("UPDATE listings SET reminded=1 WHERE id=?", (r["id"],))
     except Exception as e:
         print("Expire error:", e)
 
@@ -588,6 +738,7 @@ def expire_old_listings(force=False):
 def _housekeeping():
     if request.method == "GET" and not request.path.startswith(("/uploads/", "/photo_of/")):
         expire_old_listings()
+        maybe_backup()
 
 # ---------- price & WhatsApp helpers ----------
 PERIOD_MAP = {
@@ -674,9 +825,97 @@ def face_verify(selfie_path, id_doc_path):
 # BASE TEMPLATE (with back button)
 # =============================================================
 BASE_HTML = """
+{% macro map_picker(lat, lng) %}
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<label>📍 Property location on the map (recommended)</label>
+<div id="pickmap" style="height:300px;border-radius:10px;border:1px solid var(--line);margin-bottom:8px"></div>
+<div class="row" style="align-items:center">
+  <button type="button" class="btn sec sm" id="locme">📍 Use my current location</button>
+  <input id="mapq" placeholder="Search a place, e.g. Avondale Shops, Harare" style="flex:2">
+  <button type="button" class="btn sec sm" id="mapgo">Search</button>
+  <button type="button" class="btn sec sm" id="mapclear">Clear pin</button>
+</div>
+<input type="hidden" name="lat" id="latf" value="{{ lat if lat is not none else '' }}">
+<input type="hidden" name="lng" id="lngf" value="{{ lng if lng is not none else '' }}">
+<p class="muted" id="mapnote">Tap the map to drop the pin, or drag it. The pin is public — place it near the property if you prefer not to show the exact spot.</p>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+(function(){
+  var latF=document.getElementById('latf'), lngF=document.getElementById('lngf'), note=document.getElementById('mapnote');
+  if(!window.L){ note.textContent='The map could not load — check your connection and refresh.'; return; }
+  var has = latF.value!=='' && lngF.value!=='';
+  var map=L.map('pickmap').setView(has?[+latF.value,+lngF.value]:[-19.0154,29.1549], has?16:6);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+  var marker=null;
+  function setPin(la,ln,zoom){
+    latF.value=la.toFixed(6); lngF.value=ln.toFixed(6);
+    if(marker){ marker.setLatLng([la,ln]); }
+    else { marker=L.marker([la,ln],{draggable:true}).addTo(map);
+           marker.on('dragend',function(){ var p=marker.getLatLng(); setPin(p.lat,p.lng); }); }
+    note.textContent='📍 Pin set ('+la.toFixed(5)+', '+ln.toFixed(5)+'). Drag it to adjust.';
+    if(zoom) map.setView([la,ln],zoom);
+  }
+  if(has) setPin(+latF.value,+lngF.value);
+  map.on('click',function(e){ setPin(e.latlng.lat,e.latlng.lng); });
+  document.getElementById('locme').onclick=function(){
+    if(!navigator.geolocation){ note.textContent='Your browser does not support location.'; return; }
+    note.textContent='Finding your location…';
+    navigator.geolocation.getCurrentPosition(
+      function(p){ setPin(p.coords.latitude,p.coords.longitude,17); },
+      function(){ note.textContent='Could not get your location. Allow location access for this site, or tap the map instead.'; },
+      {enableHighAccuracy:true,timeout:15000});
+  };
+  async function go(){
+    var q=document.getElementById('mapq').value.trim(); if(!q) return;
+    note.textContent='Searching…';
+    try{
+      var r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=zw&q='+encodeURIComponent(q));
+      var j=await r.json();
+      if(j.length){ setPin(parseFloat(j[0].lat),parseFloat(j[0].lon),16); }
+      else { note.textContent='Place not found — try a nearby landmark, or tap the map.'; }
+    }catch(e){ note.textContent='Search failed — tap the map instead.'; }
+  }
+  document.getElementById('mapgo').onclick=go;
+  document.getElementById('mapq').addEventListener('keydown',function(e){ if(e.key==='Enter'){ e.preventDefault(); go(); } });
+  document.getElementById('mapclear').onclick=function(){
+    latF.value=''; lngF.value=''; if(marker){ map.removeLayer(marker); marker=null; } note.textContent='Pin cleared.';
+  };
+  setTimeout(function(){ map.invalidateSize(); },300);
+})();
+</script>
+{% endmacro %}
+{% macro map_view(lat, lng) %}
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+  <h3>📍 Location</h3>
+  <div id="viewmap" style="height:260px;border-radius:10px;border:1px solid var(--line)"></div>
+  <div class="row" style="margin-top:8px">
+    <a class="btn sec sm" target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination={{ lat }},{{ lng }}">🧭 Get directions</a>
+    <a class="btn sec sm" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query={{ lat }},{{ lng }}">Open in Google Maps</a>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+(function(){
+  if(!window.L) return;
+  var la={{ lat|tojson }}, ln={{ lng|tojson }};
+  var m=L.map('viewmap',{scrollWheelZoom:false}).setView([la,ln],15);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(m);
+  L.marker([la,ln]).addTo(m);
+})();
+</script>
+{% endmacro %}
 <!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Accommodation Link</title>
+<title>{{ page_title or 'Accommodation Link — verified homes, shops, stands & lodges in Zimbabwe' }}</title>
+<meta name="description" content="{{ page_desc or 'Find houses, shops, stands and lodges to rent or buy in Zimbabwe. Verified owners, direct WhatsApp contact, no rent collected by us.' }}">
+<meta property="og:site_name" content="Accommodation Link">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ page_title or 'Accommodation Link' }}">
+<meta property="og:description" content="{{ page_desc or 'Find verified houses, shops, stands and lodges in Zimbabwe.' }}">
+{% if og_image %}<meta property="og:image" content="{{ og_image }}">{% endif %}
+{% if canonical %}<link rel="canonical" href="{{ canonical }}"><meta property="og:url" content="{{ canonical }}">{% endif %}
+<meta name="twitter:card" content="{{ 'summary_large_image' if og_image else 'summary' }}">
 <style>
 :root{--navy:#0a1f44;--navy2:#122a5c;--gold:#d4af37;--gold2:#e8c860;--bg:#f7f6f2;--line:#e3dfd2;--muted:#6b7280;}
 *{box-sizing:border-box}
@@ -737,9 +976,11 @@ footer em{color:var(--gold)}
     <a href="/">Browse</a>
     <a href="/transport">Transport</a>
     <a href="/saved">Saved</a>
+    <a href="/alerts/new">🔔 Alerts</a>
     {% if current_user %}
       {% if current_user.role == 'admin' %}<a href="/admin">Admin</a>
       {% else %}<a href="/dashboard">Dashboard</a>{% endif %}
+      {% if current_user.role != 'admin' %}<a href="/dashboard/messages">💬 Messages{% if unread_count %} <span class="badge rej">{{ unread_count }}</span>{% endif %}</a>{% endif %}
       <a href="/account">Account</a>
       <a href="/logout">Logout ({{ current_user.full_name }})</a>
     {% else %}
@@ -749,18 +990,33 @@ footer em{color:var(--gold)}
   </nav>
 </header>
 <main>
-<div style="margin-bottom:10px">
-  <button onclick="if(history.length>1 && document.referrer.startsWith(location.origin)){history.back()}else{location.href='/'}"
-          class="btn sec sm">← Back</button>
-</div>
+{% if back_url %}<div style="margin-bottom:10px">
+  <button type="button" class="btn sec sm" onclick="goBack({{ back_url|tojson }})">← Back</button>
+</div>{% endif %}
 {% with msgs = get_flashed_messages(with_categories=true) %}
   {% for cat, m in msgs %}<div class="flash {{ 'err' if cat=='error' }}">{{ m }}</div>{% endfor %}
 {% endwith %}
 {% block content %}{% endblock %}
 </main>
 <footer><em>{{ get_setting('site_credit') }}</em> &nbsp;·&nbsp; <a href="/about-developer" style="color:#d6d1c2">About the developer</a><br>
-<small>DISCLAIMER: Advertising only. We do NOT collect rent. VIEW Before You Pay. · <a href="/terms" style="color:#d6d1c2">Terms</a> · <a href="/privacy" style="color:#d6d1c2">Privacy</a></small>
+<small><a href="/alerts/new" style="color:#d6d1c2">Get listing alerts</a> · DISCLAIMER: Advertising only. We do NOT collect rent. VIEW Before You Pay. · <a href="/terms" style="color:#d6d1c2">Terms</a> · <a href="/privacy" style="color:#d6d1c2">Privacy</a></small>
 </footer>
+<script>
+/* Back = real browser history when it came from a normal page on this site; otherwise a sensible parent page.
+   Form/result pages (login, register, checkout, new/edit) are skipped so Back never lands on a stale form. */
+function goBack(fallback){
+  try{
+    var ref = document.referrer;
+    if(ref && ref.indexOf(location.origin) === 0 && history.length > 1){
+      var p = new URL(ref).pathname;
+      var bad = ['/login','/register','/checkout','/listing/new'];
+      var isForm = bad.some(function(b){ return p.indexOf(b) === 0; }) || p.endsWith('/edit') || p.endsWith('/renew');
+      if(p !== location.pathname && !isForm){ history.back(); return; }
+    }
+  }catch(e){}
+  location.href = fallback;
+}
+</script>
 </body></html>
 """
 
@@ -773,16 +1029,50 @@ def render_page(html, **kwargs):
     return render_template_string(BASE_HTML.replace("{% block content %}{% endblock %}", html), **kwargs)
 
 
+def _back_fallback():
+    """Parent page for the Back button's fallback; None hides the button (home page)."""
+    p = request.path
+    if p == "/": return None
+    if p == "/admin": return "/"
+    if p.startswith("/admin/"): return "/admin"
+    if re.match(r"^/listing/\d+/(edit|renew)$", p): return "/dashboard/listings"
+    if p.startswith("/dashboard/messages/"): return "/dashboard/messages"
+    if p.startswith("/checkout/"): return "/payments"
+    if p == "/transport": return "/"
+    if p.startswith("/transport/"): return "/transport"
+    if p.startswith("/chat/"): return "/saved"
+    return "/"
+
+
+@app.after_request
+def _no_cache_html(resp):
+    # pressing the browser Back button then re-loads pages (fresh CSRF token, fresh flash messages)
+    if resp.mimetype == "text/html" and "Cache-Control" not in resp.headers:
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def slugify(s):
+    return re.sub(r"[^a-z0-9]+", "-", (s or "").lower()).strip("-")
+
+
+def unread_total(u):
+    if not u or u["role"] == "admin": return 0
+    if "_unread" not in g:
+        g._unread = q("SELECT COUNT(*) c FROM messages m JOIN conversations c ON c.id=m.conversation_id "
+                      "WHERE c.agent_id=? AND m.sender='tenant' AND m.read_at IS NULL", (u["id"],), one=True)["c"]
+    return g._unread
+
+
 @app.context_processor
 def inject():
     u = current_user()
-    uc = 0
-    if u and u["role"] in ("agent","landlord","lodge"):
-        uc = q("SELECT COUNT(*) c FROM messages m JOIN conversations c ON c.id=m.conversation_id WHERE c.agent_id=? AND m.sender='tenant' AND m.read_at IS NULL", (u["id"],), one=True)["c"]
+    uc = unread_total(u)
     return dict(current_user=u, get_setting=get_setting, unread_count=uc,
                 wa_number=wa_number, tel_number=tel_number,
                 price_label=price_label, wa_listing_link=wa_listing_link,
-                PERIOD_MAP=PERIOD_MAP, csrf_token=csrf_token)
+                PERIOD_MAP=PERIOD_MAP, csrf_token=csrf_token, back_url=_back_fallback(),
+                slugify=slugify, smtp_ok=smtp_configured())
 
 
 def tab_bar(role, active):
@@ -790,8 +1080,9 @@ def tab_bar(role, active):
         "admin": [("/admin","Dashboard"),("/admin/verifications","Verifications"),
                   ("/admin/payments","Payments"),("/admin/listings","Listings"),
                   ("/admin/users","Users"),("/admin/transport","Transport"),
-                  ("/admin/durations","Durations"),("/admin/tiers","Plans"),
-                  ("/admin/audit","Audit log"),("/admin/settings","Settings")],
+                  ("/admin/durations","Durations"),("/admin/tiers","Plans"),("/admin/boosts","Boosts"),
+                  ("/admin/alerts","Alerts"),("/admin/reviews","Reviews"),("/admin/insights","Insights"),
+                  ("/admin/backup","Backups"),("/admin/audit","Audit log"),("/admin/settings","Settings")],
         "landlord": [("/dashboard/listings","My Listings"),
                      ("/listing/new","New Listing"),("/dashboard/messages","Messages"),
                      ("/subscription","Subscription"),("/payments","Payments"),
@@ -808,8 +1099,10 @@ def tab_bar(role, active):
                       ("/verify","Verification"),("/account","Account")],
     }.get(role, [])
     out = '<div class="tabs">'
+    n = unread_total(current_user())
     for url, label in tabs:
         cls = "active" if url == active else ""
+        if url == "/dashboard/messages" and n: label += f" ({n})"
         out += f'<a class="{cls}" href="{url}">{label}</a>'
     out += "</div>"
     return out
@@ -850,13 +1143,16 @@ CAT_KEYS = {c for c, _ in CATEGORIES}
 PUBLIC_STATUSES = ("active", "expired", "closed")
 
 
-@app.route("/")
-def home():
-    a = request.args
+CAT_PHRASE = {"house_rent": "Houses to rent", "house_sale": "Houses for sale", "shop_rent": "Shops to rent",
+              "shop_sale": "Shops for sale", "stand_sale": "Stands for sale", "lodge": "Lodges & guesthouses"}
+
+
+def browse(a, heading=None, seo_title=None, seo_desc=None, canonical=None):
+    """Search/browse page used by the home page and the /in/<city> landing pages. `a` is a dict of filters."""
     where, args = ["l.status='active'", "u.blacklisted=0"], []
-    city = a.get("city", "").strip()
+    city = (a.get("city") or "").strip()
     if city: where.append("lower(l.city)=?"); args.append(city.lower())
-    suburb = a.get("suburb", "").strip()
+    suburb = (a.get("suburb") or "").strip()
     if suburb: where.append("lower(l.suburb) LIKE ?"); args.append(f"%{suburb.lower()}%")
     if a.get("category") in CAT_KEYS: where.append("l.category=?"); args.append(a["category"])
     if a.get("currency") in ("USD", "ZWG"): where.append("l.currency=?"); args.append(a["currency"])
@@ -866,70 +1162,159 @@ def home():
     if rooms is not None: where.append("l.rooms>=?"); args.append(rooms)
     sort = a.get("sort", "")
     order = {"new": "l.created_at DESC, l.id DESC", "price_asc": "l.price ASC", "price_desc": "l.price DESC"}.get(
-        sort, "l.is_featured DESC, (l.views + l.clicks*2) DESC, l.created_at DESC")
+        sort, "l.is_featured DESC, u.verified_badge DESC, (l.views + l.clicks*2) DESC, l.created_at DESC")
     per_page = 24
     page = max(1, pint(a.get("page"), 1, 100000) or 1)
     base = "FROM listings l JOIN users u ON u.id=l.user_id WHERE " + " AND ".join(where)
     total = q("SELECT COUNT(*) c " + base, args, one=True)["c"]
-    listings = q("SELECT l.*, u.verified_badge " + base + f" ORDER BY {order} LIMIT ? OFFSET ?",
-                 args + [per_page, (page - 1) * per_page])
+    listings = q("SELECT l.*, u.verified_badge, "
+                 "(SELECT ROUND(AVG(rating),1) FROM reviews WHERE listing_id=l.id) rating, "
+                 "(SELECT COUNT(*) FROM reviews WHERE listing_id=l.id) n_reviews " + base +
+                 f" ORDER BY {order} LIMIT ? OFFSET ?", args + [per_page, (page - 1) * per_page])
     pages = max(1, -(-total // per_page))
+    filtered = any(a.get(k) for k in ("city", "suburb", "category", "min_price", "max_price", "rooms", "currency"))
+    # demand log for the admin "Insights" page (page 1 of real searches only, rate limited per visitor)
+    if filtered and page == 1 and rate_limit(f"slog:{request.remote_addr}", 40, 3600):
+        ex("INSERT INTO search_log(city,category,max_price,results) VALUES(?,?,?,?)",
+           (city.lower() or None, a.get("category") if a.get("category") in CAT_KEYS else None, mx, total))
+        if rate_limit("slprune", 1, 3600): ex("DELETE FROM search_log WHERE created_at < datetime('now','-90 days')")
     cities = [r["city"] for r in q("SELECT DISTINCT city FROM listings WHERE status='active' ORDER BY city")]
-    pager_qs = urllib.parse.urlencode({k: v for k, v in a.items() if k != "page" and v})
+    top_cities, areas = [], []
+    if not filtered:
+        top_cities = q("SELECT l.city, COUNT(*) n FROM listings l JOIN users u ON u.id=l.user_id "
+                       "WHERE l.status='active' AND u.blacklisted=0 GROUP BY l.city ORDER BY n DESC LIMIT 12")
+    elif city and not suburb:
+        areas = q("SELECT l.suburb, COUNT(*) n FROM listings l JOIN users u ON u.id=l.user_id WHERE l.status='active' "
+                  "AND u.blacklisted=0 AND lower(l.city)=? AND l.suburb IS NOT NULL AND l.suburb!='' "
+                  "GROUP BY l.suburb ORDER BY n DESC LIMIT 12", (city.lower(),))
+    pager_path = urllib.parse.urlparse(canonical).path if canonical else "/"
+    landing = pager_path != "/"        # /in/<city>: the city/suburb live in the path, not the query string
+    pager_qs = urllib.parse.urlencode({k: v for k, v in a.items()
+                                       if v and k != "page" and not (landing and k in ("city", "suburb"))})
+    alert_qs = urllib.parse.urlencode({k: a.get(k) for k in ("city", "category", "max_price", "rooms") if a.get(k)})
     return render_page("""
     <div class="hero">
-      <h1>Accommodation <em>Link</em> — Find your next home in Zimbabwe</h1>
-      <form class="searchbar" method="get">
-        <input name="city" placeholder="City" value="{{ request.args.city or '' }}" list="cl">
+      <h1>{{ h1 or 'Accommodation Link — Find your next home in Zimbabwe' }}</h1>
+      <form class="searchbar" method="get" action="/">
+        <input name="city" placeholder="City" value="{{ f.city or '' }}" list="cl">
         <datalist id="cl">{% for c in cities %}<option value="{{ c }}">{% endfor %}</datalist>
-        <input name="suburb" placeholder="Suburb" value="{{ request.args.suburb or '' }}">
+        <input name="suburb" placeholder="Suburb" value="{{ f.suburb or '' }}">
         <select name="category">
           <option value="">Any category</option>
-          {% for k, label in categories %}<option value="{{ k }}" {{ 'selected' if request.args.category==k }}>{{ label }}</option>{% endfor %}
+          {% for k, label in categories %}<option value="{{ k }}" {{ 'selected' if f.category==k }}>{{ label }}</option>{% endfor %}
         </select>
         <select name="currency">
           <option value="">Any currency</option>
-          <option value="USD" {{ 'selected' if request.args.currency=='USD' }}>USD</option>
-          <option value="ZWG" {{ 'selected' if request.args.currency=='ZWG' }}>ZWG</option>
+          <option value="USD" {{ 'selected' if f.currency=='USD' }}>USD</option>
+          <option value="ZWG" {{ 'selected' if f.currency=='ZWG' }}>ZWG</option>
         </select>
-        <input name="min_price" type="number" min="0" placeholder="Min price" value="{{ request.args.min_price or '' }}">
-        <input name="max_price" type="number" min="0" placeholder="Max price" value="{{ request.args.max_price or '' }}">
-        <input name="rooms" type="number" min="0" placeholder="Min rooms" value="{{ request.args.rooms or '' }}">
+        <input name="min_price" type="number" min="0" placeholder="Min price" value="{{ f.min_price or '' }}">
+        <input name="max_price" type="number" min="0" placeholder="Max price" value="{{ f.max_price or '' }}">
+        <input name="rooms" type="number" min="0" placeholder="Min rooms" value="{{ f.rooms or '' }}">
         <select name="sort">
           <option value="">Trending</option>
-          <option value="new" {{ 'selected' if request.args.sort=='new' }}>Newest</option>
-          <option value="price_asc" {{ 'selected' if request.args.sort=='price_asc' }}>Price: low to high</option>
-          <option value="price_desc" {{ 'selected' if request.args.sort=='price_desc' }}>Price: high to low</option>
+          <option value="new" {{ 'selected' if f.sort=='new' }}>Newest</option>
+          <option value="price_asc" {{ 'selected' if f.sort=='price_asc' }}>Price: low to high</option>
+          <option value="price_desc" {{ 'selected' if f.sort=='price_desc' }}>Price: high to low</option>
         </select>
         <button class="btn">Search</button>
       </form>
     </div>
-    <h2>🔥 {{ 'Results' if request.args.keys()|list|reject('equalto','page')|list else 'Trending / Latest' }} <span class="muted">({{ total }})</span></h2>
+    {% if top_cities %}<p style="margin-top:12px"><span class="muted">Browse by city:</span>
+      {% for c in top_cities %}<a class="badge" style="margin-right:4px" href="/in/{{ slugify(c.city) }}">{{ c.city }} ({{ c.n }})</a>{% endfor %}</p>{% endif %}
+    {% if areas %}<p style="margin-top:12px"><span class="muted">Popular areas:</span>
+      {% for s in areas %}<a class="badge" style="margin-right:4px" href="/in/{{ slugify(f.city) }}/{{ slugify(s.suburb) }}">{{ s.suburb }} ({{ s.n }})</a>{% endfor %}</p>{% endif %}
+    <h2>{{ heading }} <span class="muted">({{ total }})</span></h2>
     <div class="grid">
       {% for l in listings %}
       <div class="listing">
-        <a href="/listing/{{ l.id }}"><img loading="lazy" alt="" src="/photo_of/{{ l.id }}"></a>
+        <a href="/listing/{{ l.id }}"><img loading="lazy" alt="{{ l.title }}" src="/photo_of/{{ l.id }}"></a>
         <div class="body">
           <div class="price">{{ price_label(l) }}</div>
           <div style="font-weight:700;margin:4px 0">{{ l.title }}</div>
           <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }}</div>
           {% if l.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}
           {% if l.is_featured %}<span class="badge ok">★ Featured</span>{% endif %}
+          {% if l.n_reviews %}<span class="muted">★ {{ l.rating }} ({{ l.n_reviews }})</span>{% endif %}
           <div style="margin-top:8px">
             <a class="btn wa sm" target="_blank" rel="noopener" href="{{ wa_listing_link(l) }}">💬 WhatsApp</a>
           </div>
         </div>
       </div>
-      {% else %}<p class="muted">No listings match your search.</p>{% endfor %}
+      {% else %}
+        <div class="card"><p>No listings match your search yet.</p>
+        <p><a class="btn" href="/alerts/new?{{ alert_qs }}">🔔 Alert me when one is posted</a></p></div>
+      {% endfor %}
     </div>
+    {% if listings and filtered %}<p><a class="btn sec sm" href="/alerts/new?{{ alert_qs }}">🔔 Alert me about new listings like these</a></p>{% endif %}
     {% if pages > 1 %}
     <div class="pager">
-      {% if page > 1 %}<a class="btn sec sm" href="/?{{ pager_qs }}{{ '&' if pager_qs }}page={{ page-1 }}">← Prev</a>{% endif %}
+      {% if page > 1 %}<a class="btn sec sm" href="{{ pager_path }}?{{ pager_qs }}{{ '&' if pager_qs }}page={{ page-1 }}">← Prev</a>{% endif %}
       <span class="muted">Page {{ page }} of {{ pages }}</span>
-      {% if page < pages %}<a class="btn sec sm" href="/?{{ pager_qs }}{{ '&' if pager_qs }}page={{ page+1 }}">Next →</a>{% endif %}
+      {% if page < pages %}<a class="btn sec sm" href="{{ pager_path }}?{{ pager_qs }}{{ '&' if pager_qs }}page={{ page+1 }}">Next →</a>{% endif %}
     </div>
     {% endif %}
-    """, listings=listings, cities=cities, categories=CATEGORIES, total=total, page=page, pages=pages, pager_qs=pager_qs)
+    """, listings=listings, cities=cities, categories=CATEGORIES, total=total, page=page, pages=pages,
+        pager_qs=pager_qs, pager_path=pager_path, f=a, filtered=filtered, top_cities=top_cities, areas=areas,
+        heading=heading or ("Results" if filtered else "Trending / Latest"), h1=None if not seo_title else seo_title.split(" — ")[0],
+        page_title=seo_title, page_desc=seo_desc, canonical=canonical, alert_qs=alert_qs)
+
+
+@app.route("/")
+def home():
+    return browse(dict(request.args.items()), canonical=request.url_root.rstrip("/") + "/" if not request.args else None)
+
+
+def _city_from_slug(slug):
+    for r in q("SELECT DISTINCT city FROM listings WHERE status='active'"):
+        if slugify(r["city"]) == slug: return r["city"]
+
+def _suburb_from_slug(city, slug):
+    for r in q("SELECT DISTINCT suburb FROM listings WHERE status='active' AND lower(city)=lower(?) "
+               "AND suburb IS NOT NULL AND suburb!=''", (city,)):
+        if slugify(r["suburb"]) == slug: return r["suburb"]
+
+
+@app.route("/in/<city_slug>")
+@app.route("/in/<city_slug>/<suburb_slug>")
+def browse_city(city_slug, suburb_slug=None):
+    """SEO landing pages, e.g. /in/harare and /in/harare/avondale?category=house_rent"""
+    city = _city_from_slug(city_slug)
+    if not city: abort(404)
+    a = dict(request.args.items()); a["city"] = city; a.pop("suburb", None)
+    place = city
+    if suburb_slug:
+        sub = _suburb_from_slug(city, suburb_slug)
+        if not sub: abort(404)
+        a["suburb"] = sub; place = f"{sub}, {city}"
+    phrase = CAT_PHRASE.get(a.get("category"), "Property to rent & buy")
+    canonical = request.url_root.rstrip("/") + request.path + (f"?category={a['category']}" if a.get("category") in CAT_KEYS else "")
+    return browse(a, heading=f"{phrase} in {place}",
+                  seo_title=f"{phrase} in {place} — Accommodation Link",
+                  seo_desc=f"Browse {phrase.lower()} in {place}, Zimbabwe. Photos, prices and direct WhatsApp contact with owners and agents.",
+                  canonical=canonical)
+
+
+@app.route("/sitemap.xml")
+def sitemap():
+    base = request.url_root.rstrip("/")
+    urls = [base + "/", base + "/transport"]
+    for r in q("SELECT DISTINCT city, suburb FROM listings WHERE status='active'"):
+        urls.append(f"{base}/in/{slugify(r['city'])}")
+        if r["suburb"]: urls.append(f"{base}/in/{slugify(r['city'])}/{slugify(r['suburb'])}")
+    urls += [f"{base}/listing/{r['id']}" for r in q("SELECT id FROM listings WHERE status='active' ORDER BY id DESC LIMIT 5000")]
+    urls = list(dict.fromkeys(urls))
+    xml = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + \
+          "".join(f"<url><loc>{u.replace('&', '&amp;')}</loc></url>" for u in urls) + "</urlset>"
+    return Response(xml, mimetype="application/xml")
+
+
+@app.route("/robots.txt")
+def robots():
+    base = request.url_root.rstrip("/")
+    return Response("User-agent: *\nDisallow: /admin\nDisallow: /dashboard\nDisallow: /chat/\nDisallow: /checkout\n"
+                    "Disallow: /account\nDisallow: /click/\nDisallow: /alerts/off/\n"
+                    f"Sitemap: {base}/sitemap.xml\n", mimetype="text/plain")
 
 
 PLACEHOLDER_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300">'
@@ -943,7 +1328,9 @@ def photo_of(lid):
     if r:
         u = current_user()
         if r["status"] in PUBLIC_STATUSES or (u and (u["id"] == r["user_id"] or u["role"] == "admin")):
-            return redirect(f"/uploads/{r['url']}")
+            resp = redirect(f"/uploads/{best_photo(r['url'])}")
+            resp.headers["Cache-Control"] = "public, max-age=300"
+            return resp
     return Response(PLACEHOLDER_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=300"})
 
 
@@ -954,7 +1341,9 @@ REPORT_REASONS = ["Scam / fake listing", "Already rented or sold", "Wrong price"
 @app.route("/listing/<int:lid>")
 def listing_detail(lid):
     l = q("SELECT l.*, u.verified_badge, u.blacklisted AS owner_blocked, u.full_name AS agent_name, "
-          "u.role AS agent_role, u.id AS aid FROM listings l JOIN users u ON u.id=l.user_id WHERE l.id=?", (lid,), one=True)
+          "u.role AS agent_role, u.id AS aid, "
+          "CAST(julianday('now')-julianday(l.last_confirmed) AS INTEGER) AS confirmed_ago "
+          "FROM listings l JOIN users u ON u.id=l.user_id WHERE l.id=?", (lid,), one=True)
     u = current_user()
     if not l or l["status"] == "deleted": 
         if not (l and u and u["role"] == "admin"): abort(404)
@@ -968,6 +1357,11 @@ def listing_detail(lid):
         if lid not in seen:
             ex("UPDATE listings SET views=views+1 WHERE id=?", (lid,))
             session["viewed"] = (seen + [lid])[-200:]
+    reviews = q("SELECT * FROM reviews WHERE listing_id=? ORDER BY id DESC LIMIT 10", (lid,))
+    rstats = q("SELECT ROUND(AVG(rating),1) a, COUNT(*) n FROM reviews WHERE listing_id=?", (lid,), one=True)
+    og_image = None
+    if photos:
+        og_image = request.url_root.rstrip("/") + "/uploads/" + best_photo(photos[0]["url"])
     transports = []
     if l["category"] in ("house_rent","house_sale","shop_rent","shop_sale","stand_sale"):
         transports = q("SELECT * FROM transport_providers WHERE lower(city)=lower(?) AND blacklisted=0 "
@@ -980,6 +1374,7 @@ def listing_detail(lid):
       <h1>{{ l.title }}</h1>
       <div class="muted">📍 {{ l.suburb }}{% if l.suburb %}, {% endif %}{{ l.city }} · {{ l.category|replace('_',' ')|title }} · {{ l.rooms or '-' }} rooms · by <a href="/agent/{{ l.aid }}">{{ l.agent_name }}</a></div>
       <div class="price" style="font-size:24px;margin:8px 0">{{ price_label(l) }}</div>
+      {% if l.status == 'active' and l.confirmed_ago is not none %}<div class="muted">✅ Owner confirmed this is available {{ 'today' if l.confirmed_ago < 1 else (l.confirmed_ago|string ~ ' day(s) ago') }}</div>{% endif %}
       {% if l.category=='stand_sale' %}
         <p class="muted">Area: {{ l.area_sqm or '—' }} m² · Zoning: {{ l.zoning or '—' }} · Title: {{ l.title_deed_status or '—' }} · Access: {{ l.road_access or '—' }}</p>
         {% if l.services_available %}<p class="muted">Services: {{ l.services_available }}</p>{% endif %}
@@ -997,15 +1392,18 @@ def listing_detail(lid):
         {% if l.policies %}<p><b>Policies:</b> {{ l.policies }}</p>{% endif %}
         {% if l.nearby_attractions %}<p><b>Nearby:</b> {{ l.nearby_attractions }}</p>{% endif %}
       {% endif %}
-      {% if l.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}
+      {% if l.verified_badge %}<span class="badge">✅ Verified</span>{% else %}<span class="badge gray">Owner not ID-verified yet</span>{% endif %}
+      {% if rstats.n %}<span class="badge ok">★ {{ rstats.a }} ({{ rstats.n }})</span>{% endif %}
       <div class="grid" style="margin-top:14px">{% for p in photos %}<img alt="" src="/uploads/{{ p.url }}" style="width:100%;border-radius:8px;max-height:340px;object-fit:cover">{% endfor %}</div>
       <p style="margin-top:14px;white-space:pre-wrap">{{ l.description or '' }}</p>
+      {% if l.lat is not none and l.lng is not none %}{{ map_view(l.lat, l.lng) }}{% endif %}
       {% if l.amenities %}<p><b>Amenities:</b> {{ l.amenities }}</p>{% endif %}
-      <p class="muted" style="color:#7a1f1f"><b>Stay safe:</b> view the property in person before paying anyone. Accommodation Link never collects rent.</p>
+      <p class="muted" style="color:#7a1f1f"><b>Stay safe:</b> {% if not l.verified_badge %}this owner has not completed ID verification yet. {% endif %}view the property in person before paying anyone. Accommodation Link never collects rent.</p>
       <div class="row" style="margin-top:14px">
         <a class="btn wa" target="_blank" rel="noopener" href="{{ wa_listing_link(l) }}">💬 WhatsApp</a>
         <a class="btn call" href="tel:{{ tel_number(l.contact_phone) }}">📞 Call</a>
         <button class="btn sec" type="button" onclick="saveFav({{ l.id }})">❤ Save</button>
+        <a class="btn sec" target="_blank" rel="noopener" href="https://wa.me/?text={{ ('🏠 ' ~ l.title ~ ' — ' ~ price_label(l) ~ ' in ' ~ l.city ~ ' ' ~ request.url_root ~ 'listing/' ~ l.id)|urlencode }}">↗ Share on WhatsApp</a>
         {% if l.category in ['house_rent','house_sale','shop_rent','shop_sale','stand_sale'] %}
           <a class="btn sec" href="/transport/request?city={{ l.city|urlencode }}&linked={{ l.id }}">🚚 Need a truck?</a>
         {% endif %}
@@ -1043,6 +1441,16 @@ def listing_detail(lid):
           <a href="/transport?city={{ l.city|urlencode }}" class="muted">See all transport providers →</a>
         </div>
       {% endif %}
+      {% if rstats.n %}
+      <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px">
+        <h3>★ {{ rstats.a }} <span class="muted">({{ rstats.n }} review{{ 's' if rstats.n != 1 }} from people who enquired)</span></h3>
+        {% for r in reviews %}<div class="card" style="padding:10px;margin-bottom:8px">
+          <b>{{ '★' * r.rating }}{{ '☆' * (5 - r.rating) }}</b>
+          {% if r.viewed %}<span class="badge ok">Viewed in person</span>{% endif %}
+          {% if r.comment %}<div>{{ r.comment }}</div>{% endif %}
+          <div class="muted">{{ r.reviewer_name }} · {{ r.created_at[:10] }}</div></div>{% endfor %}
+      </div>
+      {% endif %}
       {% if l.status in ['active','expired','closed'] %}
       <details style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
         <summary class="muted" style="cursor:pointer">🚩 Report this listing</summary>
@@ -1058,7 +1466,10 @@ def listing_detail(lid):
     <script>
       function saveFav(id){ try{ let s = JSON.parse(localStorage.getItem('al_saved')||'[]'); if(!s.includes(id)) s.push(id); localStorage.setItem('al_saved', JSON.stringify(s)); alert('Saved!'); }catch(e){ alert('Could not save on this browser.'); } }
     </script>
-    """, l=l, photos=photos, transports=transports, reasons=REPORT_REASONS)
+    """, l=l, photos=photos, transports=transports, reasons=REPORT_REASONS, reviews=reviews, rstats=rstats,
+        og_image=og_image, page_title=f"{l['title']} — {price_label(l)}",
+        page_desc=((l["description"] or "")[:155] or f"{l['title']} in {l['city']}"),
+        canonical=request.url_root.rstrip("/") + f"/listing/{lid}")
 
 
 @app.route("/listing/<int:lid>/enquiry", methods=["POST"])
@@ -1105,6 +1516,8 @@ def chat_guest(token):
         return redirect(f"/chat/{token}")
     msgs = q("SELECT * FROM messages WHERE conversation_id=? ORDER BY id", (c["id"],))
     ex("UPDATE messages SET read_at=datetime('now') WHERE conversation_id=? AND sender='agent' AND read_at IS NULL", (c["id"],))
+    review = q("SELECT * FROM reviews WHERE conversation_id=?", (c["id"],), one=True)
+    has_reply = any(m["sender"] == "agent" for m in msgs)
     return render_page("""
     <div class="card">
       <h1>Conversation with {{ agent.full_name }}</h1>
@@ -1114,12 +1527,61 @@ def chat_guest(token):
       </div>
       <form method="post" style="margin-top:10px"><textarea name="body" rows="3" required maxlength="2000"></textarea><div style="margin-top:8px"><button class="btn">Reply</button></div></form>
     </div>
+    {% if review %}
+      <div class="card"><b>Your review:</b> {{ '★' * review.rating }}{{ '☆' * (5 - review.rating) }} <span class="muted">{{ review.comment or '' }}</span></div>
+    {% elif has_reply %}
+      <div class="card"><h3>How was this listing?</h3>
+        <p class="muted">Your honest rating helps other tenants spot scams and out-of-date adverts.</p>
+        <form method="post" action="/chat/{{ c.token }}/review">
+          <label>Rating</label>
+          <select name="rating"><option value="5">★★★★★ Excellent</option><option value="4">★★★★ Good</option><option value="3">★★★ OK</option><option value="2">★★ Poor</option><option value="1">★ Bad / misleading</option></select>
+          <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="viewed" value="1" style="width:auto"> I viewed the property in person</label>
+          <label>Comment (optional)</label><textarea name="comment" rows="2" maxlength="500"></textarea>
+          <div style="margin-top:8px"><button class="btn sm">Submit review</button></div>
+        </form></div>
+    {% endif %}
     <script>
       try{ const k='al_chats'; let s=JSON.parse(localStorage.getItem(k)||'[]'); const t={{ c.token|tojson }};
            if(!s.find(x=>x.token===t)){ s.push({token:t,title:{{ l.title|tojson }}}); localStorage.setItem(k,JSON.stringify(s.slice(-30))); } }catch(e){}
       const cb=document.querySelector('.chat-box'); if(cb) cb.scrollTop=cb.scrollHeight;
     </script>
-    """, c=c, l=l, agent=agent, msgs=msgs)
+    <script>
+      (function(){
+        var box=document.querySelector('.chat-box'); if(!box) return;
+        setInterval(async function(){
+          if(document.hidden) return;
+          try{
+            var r=await fetch(location.href,{credentials:'same-origin',headers:{'X-Requested-With':'fetch'}}); if(!r.ok) return;
+            var doc=new DOMParser().parseFromString(await r.text(),'text/html');
+            var nb=doc.querySelector('.chat-box'); if(!nb||nb.innerHTML===box.innerHTML) return;
+            var atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+            box.innerHTML=nb.innerHTML; if(atEnd) box.scrollTop=box.scrollHeight;
+          }catch(e){}
+        },15000);
+      })();
+    </script>
+    """, c=c, l=l, agent=agent, msgs=msgs, review=review, has_reply=has_reply)
+
+
+@app.route("/chat/<token>/review", methods=["POST"])
+def chat_review(token):
+    c = q("SELECT * FROM conversations WHERE token=?", (token,), one=True)
+    if not c: abort(404)
+    back = f"/chat/{token}"
+    if not q("SELECT 1 FROM messages WHERE conversation_id=? AND sender='agent'", (c["id"],), one=True):
+        flash("You can leave a review after the owner has replied.", "error"); return redirect(back)
+    if q("SELECT 1 FROM reviews WHERE conversation_id=?", (c["id"],), one=True):
+        flash("You have already reviewed this listing.", "error"); return redirect(back)
+    rating = pint(request.form.get("rating"), 1, 5)
+    if rating is None:
+        flash("Choose a rating.", "error"); return redirect(back)
+    if not rate_limit(f"rev:{request.remote_addr}", 10, 3600):
+        flash("Too many reviews — try later.", "error"); return redirect(back)
+    name = ((c["tenant_name"] or "Tenant").split() or ["Tenant"])[0][:20]
+    ex("INSERT INTO reviews(conversation_id,listing_id,owner_id,reviewer_name,rating,viewed,comment) VALUES(?,?,?,?,?,?,?)",
+       (c["id"], c["listing_id"], c["agent_id"], name, rating, 1 if request.form.get("viewed") else 0,
+        sanitize_text(request.form.get("comment", ""), 500)))
+    flash("Thanks for your review!"); return redirect(back)
 
 
 @app.route("/agent/<int:aid>")
@@ -1127,10 +1589,12 @@ def agent_profile(aid):
     u = q("SELECT * FROM users WHERE id=? AND role!='admin' AND blacklisted=0", (aid,), one=True)
     if not u: abort(404)
     listings = q("SELECT * FROM listings WHERE user_id=? AND status='active' ORDER BY id DESC", (aid,))
+    rating = q("SELECT ROUND(AVG(rating),1) a, COUNT(*) n FROM reviews WHERE owner_id=?", (aid,), one=True)
     return render_page("""
     <div class="card">
       <h1>{{ u.full_name }} {% if u.verified_badge %}<span class="badge">✅ Verified</span>{% endif %}</h1>
       <div class="muted">{{ u.role|capitalize }}{% if u.bio %} · {{ u.bio }}{% endif %}</div>
+      {% if rating.n %}<div style="margin-top:6px"><b>★ {{ rating.a }}</b> <span class="muted">from {{ rating.n }} review{{ 's' if rating.n != 1 }} by people who enquired</span></div>{% endif %}
       <div class="row" style="margin-top:10px">
         <a class="btn wa" target="_blank" href="https://wa.me/{{ wa_number(u.phone) }}">💬 WhatsApp</a>
         <a class="btn call" href="tel:{{ tel_number(u.phone) }}">📞 Call</a>
@@ -1147,7 +1611,7 @@ def agent_profile(aid):
           </div></div>
       {% else %}<p class="muted">No listings.</p>{% endfor %}
     </div>
-    """, u=u, listings=listings)
+    """, u=u, listings=listings, rating=rating)
 
 
 @app.route("/about-developer")
@@ -1287,8 +1751,8 @@ def register():
         except sqlite3.IntegrityError:
             flash("Email or phone already registered.", "error"); return redirect("/register")
         session.clear(); session["uid"] = uid; session.permanent = True
-        flash("Registered. Now upload your verification documents.")
-        return redirect("/verify")
+        flash("Welcome! You can post your first listing right away. Complete ID verification any time to earn the ✅ Verified badge and rank higher.")
+        return redirect("/dashboard")
     return render_page("""
     <div class="card" style="max-width:560px;margin:0 auto">
       <h1>Create account</h1>
@@ -1339,7 +1803,7 @@ def login():
         <div style="margin-top:12px"><button class="btn">Login</button></div>
       </form>
       <p class="muted" style="margin-top:10px">New here? <a href="/register">Create an account</a> ·
-        Forgot your password? <a href="https://wa.me/{{ get_setting('whatsapp_support_number') }}" target="_blank" rel="noopener">Contact support</a></p>
+        {% if smtp_ok %}<a href="/forgot">Forgot your password?</a>{% else %}Forgot your password? <a href="https://wa.me/{{ get_setting('whatsapp_support_number') }}" target="_blank" rel="noopener">Contact support</a>{% endif %}</p>
     </div>
     """, nxt=nxt)
 
@@ -1451,7 +1915,8 @@ def verify():
     last = q("SELECT status, admin_note, created_at FROM verifications WHERE user_id=? ORDER BY id DESC LIMIT 1", (u["id"],), one=True)
     return render_page(tab_bar(u["role"], "/verify") + """
     <div class="card">
-      <h1>Verify your account</h1>
+      <h1>Get your ✅ Verified badge</h1>
+      <p class="muted">Verification is optional for posting, but verified owners get a badge, rank higher in search and win more enquiries.</p>
       <p class="muted">Status: <b>{{ u.verification_status }}</b></p>
       {% if last and last.status == 'rejected' %}<div class="flash err"><b>Your last submission was rejected.</b> {% if last.admin_note %}Reason: {{ last.admin_note }}{% endif %} Please fix this and upload again.</div>{% endif %}
       {% if last and last.status == 'pending' %}<div class="flash">Your documents (submitted {{ last.created_at }}) are awaiting review. Uploading again replaces them.</div>{% endif %}
@@ -1493,6 +1958,18 @@ def dashboard():
     return redirect("/dashboard/listings")
 
 
+def free_trial_days_for(u, sub=None):
+    """Days of free listing the user is entitled to (first listing only; once per person)."""
+    if sub: return 0
+    days = pint(get_setting("free_trial_days", "14"), 0, 365) or 0
+    if not days: return 0
+    if q("SELECT 1 FROM listings WHERE user_id=? AND free_days IS NOT NULL", (u["id"],), one=True): return 0
+    if u["national_id_number"] and q("SELECT 1 FROM listings l JOIN users x ON x.id=l.user_id "
+                                     "WHERE x.national_id_number=? AND l.free_days IS NOT NULL", (u["national_id_number"],), one=True):
+        return 0
+    return days
+
+
 def subscription_slot(u):
     """Active subscription that still has free listing slots, else None."""
     sub = active_subscription(u["id"])
@@ -1515,13 +1992,20 @@ def dashboard_listings():
         (SELECT id FROM payments WHERE listing_id=l.id AND status IN ('pending_proof','awaiting_verification','rejected') ORDER BY id DESC LIMIT 1) pay_id,
         (SELECT status FROM payments WHERE listing_id=l.id ORDER BY id DESC LIMIT 1) pay_status
         FROM listings l WHERE l.user_id=? AND l.status!='deleted' ORDER BY l.id DESC""", (u["id"],))
+    cd = pint(get_setting("confirm_days", "14"), 1, 365) or 14
+    soon = f"-{max(1, cd - 5)} days"
+    listings = [dict(r, needs_confirm=bool(r["status"] == "active" and r["last_confirmed"] and
+                                           db().execute("SELECT ? < datetime('now', ?)", (r["last_confirmed"], soon)).fetchone()[0]))
+                for r in listings]
     sub = active_subscription(u["id"])
     return render_page(tab_bar(u["role"], "/dashboard/listings") + """
+    {% set nc = listings|selectattr('needs_confirm')|list|length + listings|selectattr('status','equalto','stale')|list|length %}
+    {% if nc %}<div class="flash err">⏰ {{ nc }} listing(s) need you to confirm they are still available — otherwise they are hidden from search. Press <b>✅ Still available</b>.</div>{% endif %}
     <div class="card">
       <h1>My listings ({{ listings|length }})</h1>
       <p class="muted">Verification: <b>{{ u.verification_status }}</b>
         {% if sub %} · Subscription active until <b>{{ sub.ends_at }}</b> (UTC){% endif %}</p>
-      {% if u.verification_status != 'verified' %}<p><a class="btn" href="/verify">Complete verification</a></p>{% endif %}
+      {% if u.verification_status != 'verified' %}<p class="flash">🛡️ Get the <b>✅ Verified</b> badge — tenants trust verified owners and verified listings rank higher. <a href="/verify"><b>Verify now</b></a></p>{% endif %}
       <p><a class="btn" href="/listing/new">+ New listing</a></p>
     </div>
     <div class="card" style="overflow-x:auto">
@@ -1538,16 +2022,19 @@ def dashboard_listings():
             {% elif l.status == 'pending_payment' %}<span class="badge pending">awaiting payment</span>
             {% elif l.status == 'rejected' %}<span class="badge rej">rejected</span>
             {% elif l.status == 'expired' %}<span class="badge gray">expired</span>
+            {% elif l.status == 'stale' %}<span class="badge pending">hidden — confirm it's still available</span>
             {% elif l.status == 'closed' %}<span class="badge gray">rented / sold</span>
             {% else %}<span class="badge gray">{{ l.status }}</span>{% endif %}
             {% if l.status == 'rejected' and l.admin_note %}<div class="muted">Reason: {{ l.admin_note }}<br>Edit the listing to resubmit.</div>{% endif %}
           </td>
           <td>{{ l.views }} / {{ l.clicks }}</td>
-          <td>{{ l.expires_at or '-' }}</td>
+          <td>{{ l.expires_at or '-' }}{% if l.is_featured and l.featured_until %}<div class="muted">★ boosted until {{ l.featured_until }}</div>{% endif %}</td>
           <td style="white-space:nowrap">
             <a class="btn sm sec" href="/listing/{{ l.id }}/edit">Edit</a>
             {% if l.status == 'pending_payment' and l.pay_id %}<a class="btn sm" href="/checkout/{{ l.pay_id }}">Pay now</a>{% endif %}
             {% if l.status == 'expired' %}<a class="btn sm" href="/listing/{{ l.id }}/renew">Renew</a>{% endif %}
+            {% if l.status == 'stale' or l.needs_confirm %}<form method="post" action="/listing/{{ l.id }}/confirm" class="inline"><button class="btn sm">✅ Still available</button></form>{% endif %}
+            {% if l.status == 'active' %}<a class="btn sm sec" href="/listing/{{ l.id }}/boost">🚀 Boost{% if l.is_featured %} (on){% endif %}</a>{% endif %}
             {% if l.status == 'active' %}
               <form method="post" action="/listing/{{ l.id }}/status" class="inline"><button class="btn sm sec" name="act" value="close" title="Hide it from search once rented or sold">Mark rented/sold</button></form>
             {% elif l.status == 'closed' %}
@@ -1597,6 +2084,8 @@ def dashboard_thread(cid):
     if not l: abort(404)
     if request.method == "POST":
         body = sanitize_text(request.form.get("body",""), 2000)
+        if body and not rate_limit(f"agentmsg:{u['id']}", 60, 3600):
+            flash("Slow down — too many messages this hour.", "error"); return redirect(f"/dashboard/messages/{cid}")
         if body:
             ex("INSERT INTO messages(conversation_id,sender,body) VALUES(?,?,?)", (cid, "agent", body))
             ex("UPDATE conversations SET last_activity=datetime('now') WHERE id=?", (cid,))
@@ -1614,10 +2103,25 @@ def dashboard_thread(cid):
         <textarea name="body" rows="3" required></textarea>
         <div style="margin-top:8px">
           <button class="btn">Send</button>
-          {% if c.tenant_phone %}<a class="btn wa" target="_blank" href="https://wa.me/{{ wa_number(c.tenant_phone) }}">💬 Notify on WhatsApp</a>{% endif %}
+          {% if c.tenant_phone %}<a class="btn wa" target="_blank" rel="noopener" href="https://wa.me/{{ wa_number(c.tenant_phone) }}?text={{ ('Hi ' ~ (c.tenant_name or '') ~ ', I replied to your enquiry about ' ~ l.title ~ ' on Accommodation Link. Read it here: ' ~ request.url_root ~ 'chat/' ~ c.token)|urlencode }}">💬 Tell tenant on WhatsApp</a>{% endif %}
         </div>
       </form>
     </div>
+    <script>
+      (function(){
+        var box=document.querySelector('.chat-box'); if(!box) return;
+        setInterval(async function(){
+          if(document.hidden) return;
+          try{
+            var r=await fetch(location.href,{credentials:'same-origin',headers:{'X-Requested-With':'fetch'}}); if(!r.ok) return;
+            var doc=new DOMParser().parseFromString(await r.text(),'text/html');
+            var nb=doc.querySelector('.chat-box'); if(!nb||nb.innerHTML===box.innerHTML) return;
+            var atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
+            box.innerHTML=nb.innerHTML; if(atEnd) box.scrollTop=box.scrollHeight;
+          }catch(e){}
+        },15000);
+      })();
+    </script>
     """, c=c, l=l, msgs=msgs, u=u)
 
 
@@ -1629,8 +2133,6 @@ def dashboard_thread(cid):
 def listing_new():
     u = current_user()
     if u["role"] == "admin": abort(403)
-    if u["verification_status"] != "verified":
-        flash("Verify your account before listing.", "error"); return redirect("/verify")
     allowed_cats = {
         "landlord": ["house_rent","house_sale","shop_rent","shop_sale","stand_sale"],
         "agent": ["house_rent","house_sale","shop_rent","shop_sale","stand_sale"],
@@ -1641,6 +2143,7 @@ def listing_new():
         flash("Your role cannot create listings.", "error"); return redirect("/dashboard")
     durations = q("SELECT * FROM listing_durations WHERE active=1 ORDER BY days")
     sub = subscription_slot(u)
+    free_days = free_trial_days_for(u, sub)
     if request.method == "POST":
         f = request.form
         cat = f.get("category")
@@ -1648,7 +2151,7 @@ def listing_new():
         if not rate_limit(f"newl:{u['id']}", 15, 86400):
             flash("Daily listing limit reached. Try again tomorrow.", "error"); return redirect("/dashboard/listings")
         d = None
-        if not sub:
+        if not sub and not free_days:
             d = q("SELECT * FROM listing_durations WHERE id=? AND active=1", (f.get("duration_id", type=int),), one=True)
             if not d: flash("Choose a duration.", "error"); return redirect("/listing/new")
         try:
@@ -1669,6 +2172,8 @@ def listing_new():
                 "contact_name": clip(f.get("contact_name"), 80) or u["full_name"],
                 "contact_phone": normalize_phone(f.get("contact_phone", "")) or u["phone"],
             }
+            if (fields["lat"] is None) != (fields["lng"] is None):
+                raise FormError("Please drop the pin on the map (or clear it) — the location was incomplete.")
             if cat == "lodge":
                 fields.update({
                     "lodging_kind": clip(f.get("lodging_kind"), 30),
@@ -1706,9 +2211,12 @@ def listing_new():
             if n: saved.append(n)
         if not saved:
             flash("Add at least one valid photo (JPG, PNG or WebP).", "error"); return redirect("/listing/new")
-        fields["status"] = "pending_review" if sub else "pending_payment"
+        fields["status"] = "pending_review" if (sub or free_days) else "pending_payment"
+        fields["last_confirmed"] = utcnow_str()
         if sub:
             fields["expires_at"] = sub["ends_at"]; fields["subscription_id"] = sub["id"]
+        elif free_days:
+            fields["free_days"] = free_days
         try:
             lid = ex(f"INSERT INTO listings({','.join(fields)}) VALUES({','.join(['?']*len(fields))})", tuple(fields.values()))
             for i, name in enumerate(saved):
@@ -1717,6 +2225,9 @@ def listing_new():
             discard_files(saved); raise
         if sub:
             flash("Listing submitted for admin review — covered by your subscription, no payment needed.")
+            return redirect("/dashboard/listings")
+        if free_days:
+            flash(f"🎁 Your first listing is FREE for {free_days} days. It goes live as soon as an admin approves it.")
             return redirect("/dashboard/listings")
         pid = ex("""INSERT INTO payments(user_id, listing_id, duration_id, type, amount, currency, ref_code, status)
                     VALUES(?,?,?,'listing_fee',?,?,?,'pending_proof')""",
@@ -1742,10 +2253,7 @@ def listing_new():
           <div><label>City</label><input name="city" required></div>
           <div><label>Suburb</label><input name="suburb"></div>
         </div>
-        <div class="row">
-          <div><label>Latitude</label><input name="lat" type="number" step="any" min="-90" max="90"></div>
-          <div><label>Longitude</label><input name="lng" type="number" step="any" min="-180" max="180"></div>
-        </div>
+        {{ map_picker(none, none) }}
 
         <div id="lodgeFields" style="display:none;border-top:1px dashed var(--line);margin-top:10px;padding-top:10px">
           <h3>Lodge details</h3>
@@ -1832,6 +2340,8 @@ def listing_new():
         <label>Photos (1–10, JPG/PNG/WebP — a site watermark is added)</label><input type="file" name="photos" multiple accept="image/*" required>
         {% if sub %}
           <p class="flash">✅ Covered by your subscription (valid until {{ sub.ends_at }} UTC) — no payment needed for this listing.</p>
+        {% elif free_days %}
+          <p class="flash">🎁 Your first listing is <b>free for {{ free_days }} days</b> — no payment needed. After that you can renew it.</p>
         {% else %}
           <label>Listing duration (price)</label>
           <select name="duration_id" required>
@@ -1840,7 +2350,7 @@ def listing_new():
             {% endfor %}
           </select>
         {% endif %}
-        <div style="margin-top:14px"><button class="btn">{{ 'Submit for review' if sub else 'Submit & continue to payment' }}</button></div>
+        <div style="margin-top:14px"><button class="btn">{{ 'Submit for review' if (sub or free_days) else 'Submit & continue to payment' }}</button></div>
       </form>
     </div>
     <script>
@@ -1850,7 +2360,7 @@ def listing_new():
       }
       toggleCat(document.querySelector('[name=category]').value);
     </script>
-    """, u=u, allowed_cats=allowed_cats, durations=durations, sub=sub)
+    """, u=u, allowed_cats=allowed_cats, durations=durations, sub=sub, free_days=free_days)
 
 
 def _own_listing(lid, u):
@@ -1876,6 +2386,10 @@ def listing_edit(lid):
             price = ffloat(f, "price", "Price", 0.01, 1e9, required=True)
             sets = {"price": price, "rooms": fint(f, "rooms", "Rooms", 0, 100), "city": city,
                     "suburb": clip(f.get("suburb"), 60), "amenities": clip(f.get("amenities"), 500)}
+            lat, lng = ffloat(f, "lat", "Latitude", -90, 90), ffloat(f, "lng", "Longitude", -180, 180)
+            if (lat is None) != (lng is None):
+                raise FormError("Please drop the pin on the map (or clear it) — the location was incomplete.")
+            sets.update({"lat": lat, "lng": lng})
             if l["category"] == "lodge":
                 sets.update({"rate_per_night": ffloat(f, "rate_per_night", "Rate per night", 0, 1e8),
                              "rate_per_week": ffloat(f, "rate_per_week", "Rate per week", 0, 1e8),
@@ -1952,6 +2466,7 @@ def listing_edit(lid):
         {% if l.category == 'stand_sale' %}
           <label>Area (m²)</label><input name="area_sqm" type="number" step="0.01" value="{{ l.area_sqm if l.area_sqm is not none else '' }}">
         {% endif %}
+        {{ map_picker(l.lat, l.lng) }}
         <label>Amenities</label><input name="amenities" value="{{ l.amenities or '' }}">
         <label>Description</label><textarea name="description" rows="4">{{ l.description or '' }}</textarea>
         <label>Contact name</label><input name="contact_name" value="{{ l.contact_name or '' }}">
@@ -1973,7 +2488,7 @@ def listing_photo_action(lid, pid, act):
         if q("SELECT COUNT(*) c FROM listing_photos WHERE listing_id=?", (lid,), one=True)["c"] <= 1:
             flash("A listing needs at least one photo.", "error")
         else:
-            ex("DELETE FROM listing_photos WHERE id=?", (pid,)); discard_files([p["url"]]); flash("Photo deleted.")
+            ex("DELETE FROM listing_photos WHERE id=?", (pid,)); discard_files([p["url"], thumb_name(p["url"])]); flash("Photo deleted.")
     else:
         ex("UPDATE listing_photos SET sort_order=sort_order+1 WHERE listing_id=?", (lid,))
         ex("UPDATE listing_photos SET sort_order=0 WHERE id=?", (pid,)); flash("Cover photo changed.")
@@ -1988,12 +2503,51 @@ def listing_status(lid):
     if act == "close" and l["status"] == "active":
         ex("UPDATE listings SET status='closed' WHERE id=?", (lid,)); flash("Marked as rented/sold — it no longer appears in search.")
     elif act == "reopen" and l["status"] == "closed":
-        cur = db().execute("UPDATE listings SET status='active' WHERE id=? AND status='closed' "
+        cur = db().execute("UPDATE listings SET status='active', last_confirmed=datetime('now'), reminded=0 WHERE id=? AND status='closed' "
                            "AND (expires_at IS NULL OR expires_at > datetime('now'))", (lid,))
         db().commit()
         flash("Listing is live again." if cur.rowcount else "This listing has expired — renew it to publish it again.",
               "message" if cur.rowcount else "error")
     return redirect("/dashboard/listings")
+
+
+@app.route("/listing/<int:lid>/confirm", methods=["POST"])
+@login_required()
+def listing_confirm(lid):
+    u = current_user(); l = _own_listing(lid, u)
+    cur = db().execute("UPDATE listings SET last_confirmed=datetime('now'), reminded=0, status='active' "
+                       "WHERE id=? AND status IN ('active','stale') AND (expires_at IS NULL OR expires_at > datetime('now'))", (lid,))
+    db().commit()
+    flash("Thanks — your listing stays visible." if cur.rowcount else "This listing can't be confirmed (it expired or is not live).",
+          "message" if cur.rowcount else "error")
+    return redirect("/dashboard/listings")
+
+
+@app.route("/listing/<int:lid>/boost", methods=["GET","POST"])
+@login_required()
+def listing_boost(lid):
+    u = current_user(); l = _own_listing(lid, u)
+    if l["status"] != "active":
+        flash("Only live listings can be boosted.", "error"); return redirect("/dashboard/listings")
+    plans = q("SELECT * FROM boost_plans WHERE active=1 ORDER BY days")
+    if request.method == "POST":
+        plan = q("SELECT * FROM boost_plans WHERE id=? AND active=1", (request.form.get("plan_id", type=int),), one=True)
+        if not plan: flash("Choose a plan.", "error"); return redirect(f"/listing/{lid}/boost")
+        pid = ex("""INSERT INTO payments(user_id, listing_id, duration_id, type, amount, currency, ref_code, status, purpose)
+                    VALUES(?,?,?,'listing_fee',?,'USD',?,'pending_proof','boost')""",
+                 (u["id"], lid, plan["id"], plan["price_usd"], gen_ref()))
+        return redirect(f"/checkout/{pid}")
+    return render_page(tab_bar(u["role"], "/dashboard/listings") + """
+    <div class="card" style="max-width:560px">
+      <h1>🚀 Boost “{{ l.title }}”</h1>
+      <p class="muted">Boosted listings get the ★ Featured badge and appear at the top of search results for the period you choose.
+         {% if l.is_featured and l.featured_until %}Currently boosted until {{ l.featured_until }} — buying again extends it.{% endif %}</p>
+      <form method="post">
+        <select name="plan_id">{% for p in plans %}<option value="{{ p.id }}">{{ p.label }} — USD {{ '%.2f'|format(p.price_usd) }}</option>{% endfor %}</select>
+        <div style="margin-top:12px"><button class="btn">Continue to payment</button></div>
+      </form>
+    </div>
+    """, l=l, plans=plans)
 
 
 @app.route("/listing/<int:lid>/renew", methods=["GET","POST"])
@@ -2002,8 +2556,6 @@ def listing_renew(lid):
     u = current_user(); l = _own_listing(lid, u)
     if l["status"] != "expired":
         flash("Only expired listings can be renewed.", "error"); return redirect("/dashboard/listings")
-    if u["verification_status"] != "verified":
-        flash("Verify your account first.", "error"); return redirect("/verify")
     durations = q("SELECT * FROM listing_durations WHERE active=1 ORDER BY days")
     sub = subscription_slot(u)
     if request.method == "POST":
@@ -2092,7 +2644,7 @@ def checkout(pid):
     return render_page("""
     <div class="card" style="max-width:600px;margin:0 auto">
       <h1>Complete EcoCash payment</h1>
-      {% if p.listing_title %}<p class="muted">For listing: {{ p.listing_title }}</p>{% endif %}
+      {% if p.listing_title %}<p class="muted">{{ '🚀 Boost for listing' if p.purpose == 'boost' else 'For listing' }}: {{ p.listing_title }}</p>{% endif %}
       <p>Amount: <b>{{ p.currency }} {{ '%.2f'|format(p.amount) }}</b></p>
       <p>Send to EcoCash:<br><b>{{ get_setting('ecocash_number') }}</b><br>
          Name: <b>{{ get_setting('ecocash_receiver_name') }}</b><br>
@@ -2117,9 +2669,9 @@ def checkout_retry(pid):
                "AND status IN ('pending_proof','awaiting_verification') ORDER BY id DESC LIMIT 1",
                (u["id"], p["type"], p["listing_id"]), one=True)
     if open_p: return redirect(f"/checkout/{open_p['id']}")
-    new = ex("""INSERT INTO payments(user_id,listing_id,tier_id,duration_id,type,amount,currency,ref_code,status)
-                VALUES(?,?,?,?,?,?,?,?,'pending_proof')""",
-             (u["id"], p["listing_id"], p["tier_id"], p["duration_id"], p["type"], p["amount"], p["currency"], gen_ref()))
+    new = ex("""INSERT INTO payments(user_id,listing_id,tier_id,duration_id,type,amount,currency,ref_code,status,purpose)
+                VALUES(?,?,?,?,?,?,?,?,'pending_proof',?)""",
+             (u["id"], p["listing_id"], p["tier_id"], p["duration_id"], p["type"], p["amount"], p["currency"], gen_ref(), p["purpose"]))
     return redirect(f"/checkout/{new}")
 
 
@@ -2136,7 +2688,7 @@ def my_payments():
         <tr><th>Date</th><th>For</th><th>Amount</th><th>Ref</th><th>Status</th><th></th></tr>
         {% for p in rows %}
         <tr><td>{{ p.created_at }}</td>
-          <td>{{ p.listing_title or 'Subscription' }}</td>
+          <td>{{ (p.listing_title or 'Subscription') ~ (' (boost)' if p.purpose == 'boost' else '') }}</td>
           <td>{{ p.currency }} {{ '%.2f'|format(p.amount) }}</td><td>{{ p.ref_code }}</td>
           <td>{% if p.status == 'verified' %}<span class="badge ok">verified</span>
               {% elif p.status == 'rejected' %}<span class="badge rej">rejected</span>
@@ -2731,7 +3283,7 @@ def admin_listings_page():
     <form method="get" class="card row">
       <div><label>Search</label><input name="q" value="{{ request.args.q or '' }}" placeholder="title, city or owner"></div>
       <div><label>Status</label><select name="status"><option value="">Any</option>
-        {% for s in ['active','pending_review','pending_payment','rejected','expired','closed','hidden','deleted'] %}<option {{ 'selected' if request.args.status==s }}>{{ s }}</option>{% endfor %}</select></div>
+        {% for s in ['active','pending_review','pending_payment','rejected','expired','closed','stale','hidden','deleted'] %}<option {{ 'selected' if request.args.status==s }}>{{ s }}</option>{% endfor %}</select></div>
       <div style="align-self:flex-end"><button class="btn">Filter</button></div>
     </form>
     <div class="card" style="overflow-x:auto"><table>
@@ -2949,7 +3501,7 @@ def admin_settings():
     keys = ["ecocash_number","ecocash_receiver_name","whatsapp_support_number",
             "whatsapp_support_display_name","site_email","default_currency",
             "watermark_text","site_credit","developer_name","developer_whatsapp",
-            "developer_email","auto_face_match_enabled"]
+            "developer_email","auto_face_match_enabled","free_trial_days","confirm_days"]
     if request.method == "POST":
         changed = []
         for k in keys:
@@ -2957,6 +3509,8 @@ def admin_settings():
             val = request.form[k].strip()[:200]
             if k == "auto_face_match_enabled" and val not in ("0", "1"): continue
             if k == "default_currency" and val not in ("USD", "ZWG"): continue
+            if k == "free_trial_days" and pint(val, 0, 365) is None: continue
+            if k == "confirm_days" and pint(val, 1, 365) is None: continue
             if val != get_setting(k): changed.append(k)
             set_setting(k, val)
         if changed: audit("settings_update", "settings", None, {"keys": changed})
@@ -3026,7 +3580,7 @@ def admin_user_delete(uid):
         ex("DELETE FROM users WHERE id=?", (uid,))
     except sqlite3.IntegrityError as e:
         flash(f"Could not delete this user ({e}). Block the account instead.", "error"); return redirect("/admin/users")
-    discard_files(docs + photos)            # KYC documents are erased with the account
+    discard_files(docs + photos + [thumb_name(x) for x in photos])            # KYC documents are erased with the account
     audit("user_delete", "users", uid, {"email": u["email"]})
     flash("User deleted."); return redirect("/admin/users")
 
@@ -3074,7 +3628,14 @@ def admin_payment(pid):
     me = current_user()["id"]
     if request.form.get("act") == "approve":
         ex("UPDATE payments SET status='verified', verified_by=?, verified_at=datetime('now') WHERE id=?", (me, pid))
-        if p["type"] == "listing_fee" and p["listing_id"]:
+        if p["purpose"] == "boost" and p["listing_id"]:
+            plan = q("SELECT * FROM boost_plans WHERE id=?", (p["duration_id"],), one=True)
+            days = plan["days"] if plan else 7
+            cur_l = q("SELECT featured_until FROM listings WHERE id=?", (p["listing_id"],), one=True)
+            base = cur_l["featured_until"] if cur_l and cur_l["featured_until"] and cur_l["featured_until"] > utcnow_str() else None
+            ex("UPDATE listings SET is_featured=1, featured_until=datetime(CASE WHEN ? IS NOT NULL THEN ? ELSE datetime('now') END, ?) WHERE id=?",
+               (base, base, f"+{days} days", p["listing_id"]))
+        elif p["type"] == "listing_fee" and p["listing_id"]:
             l = q("SELECT status FROM listings WHERE id=?", (p["listing_id"],), one=True)
             if l and l["status"] in ("pending_payment", "expired"):
                 ex("UPDATE listings SET status='pending_review', subscription_id=NULL WHERE id=?", (p["listing_id"],))
@@ -3106,13 +3667,18 @@ def admin_listing(lid):
     if l["status"] != "pending_review":
         flash("That listing is not awaiting review.", "error"); return redirect("/admin")
     if request.form.get("act") == "approve":
-        ex("UPDATE listings SET status='active', admin_note=NULL WHERE id=?", (lid,))
-        if not l["subscription_id"]:
+        ex("UPDATE listings SET status='active', admin_note=NULL, last_confirmed=datetime('now'), reminded=0 WHERE id=?", (lid,))
+        if l["free_days"] and not l["subscription_id"]:
+            ex("UPDATE listings SET expires_at=datetime('now', ?) WHERE id=?", (f"+{l['free_days']} days", lid))
+        elif not l["subscription_id"]:
             # start the paid period when the listing goes live, not while it waits in the review queue
             pay = q("SELECT d.days FROM payments p JOIN listing_durations d ON d.id=p.duration_id "
-                    "WHERE p.listing_id=? AND p.type='listing_fee' AND p.status='verified' ORDER BY p.id DESC LIMIT 1", (lid,), one=True)
+                    "WHERE p.listing_id=? AND p.type='listing_fee' AND p.status='verified' AND p.purpose IS NULL "
+                    "ORDER BY p.id DESC LIMIT 1", (lid,), one=True)
             if pay:
                 ex("UPDATE listings SET expires_at=datetime('now', ?) WHERE id=?", (f"+{pay['days']} days", lid))
+        try: match_alerts(lid)
+        except Exception as e: print("Alert matching failed:", e)
         audit("listing_approve", "listings", lid)
         flash("Live.")
     else:
@@ -3143,6 +3709,308 @@ def admin_report(rid):
         abort(400)
     audit(f"report_{act}", "reports", rid, {"listing_id": r["listing_id"]})
     flash("Updated."); return redirect("/admin")
+
+
+# =============================================================
+# TENANT ALERTS (saved searches)
+# =============================================================
+def match_alerts(lid):
+    """Called when a listing goes live: queue a match for every alert it satisfies (email sent if SMTP is set up)."""
+    l = q("SELECT * FROM listings WHERE id=? AND status='active'", (lid,), one=True)
+    if not l: return 0
+    rows = q("""SELECT * FROM alerts WHERE active=1
+                AND (city IS NULL OR city='' OR lower(city)=lower(?))
+                AND (category IS NULL OR category='' OR category=?)
+                AND (max_price IS NULL OR (? <= max_price AND (currency IS NULL OR currency='' OR currency=?)))
+                AND (min_rooms IS NULL OR COALESCE(?,0) >= min_rooms)""",
+             (l["city"], l["category"], l["price"], l["currency"], l["rooms"]))
+    base = request.url_root.rstrip("/") if request else ""
+    n = 0
+    for a in rows:
+        cur = db().execute("INSERT OR IGNORE INTO alert_matches(alert_id,listing_id) VALUES(?,?)", (a["id"], lid))
+        db().commit()
+        if not cur.rowcount: continue
+        n += 1
+        if a["email"] and send_email(a["email"], f"New listing: {l['title']}",
+                f"A new listing matches your alert on Accommodation Link:\n\n{l['title']} — {price_label(l)}\n"
+                f"{l['suburb'] or ''} {l['city']}\n{base}/listing/{lid}\n\nStop alerts: {base}/alerts/off/{a['token']}\n"):
+            ex("UPDATE alert_matches SET notified=1 WHERE alert_id=? AND listing_id=?", (a["id"], lid))
+    return n
+
+
+@app.route("/alerts/new", methods=["GET","POST"])
+def alerts_new():
+    if request.method == "POST":
+        f = request.form
+        phone = normalize_phone(f.get("phone", ""))
+        email = f.get("email", "").strip().lower()
+        if email and not valid_email(email): email = ""
+        if not phone and not email:
+            flash("Enter a valid phone number (WhatsApp) or email so we can reach you.", "error")
+            return redirect("/alerts/new?" + urllib.parse.urlencode({k: v for k, v in f.items() if k != "csrf_token" and v}))
+        if not rate_limit(f"alert:{request.remote_addr}", 5, 3600):
+            flash("Too many alerts created — try later.", "error"); return redirect("/alerts/new")
+        mine = q("SELECT COUNT(*) c FROM alerts WHERE active=1 AND ((phone!='' AND phone=?) OR (email!='' AND email=?))", (phone, email), one=True)["c"]
+        if mine >= 5:
+            flash("You already have 5 active alerts. Remove one first.", "error"); return redirect("/alerts/new")
+        try:
+            max_price = ffloat(f, "max_price", "Max price", 0, 1e9); min_rooms = fint(f, "min_rooms", "Min rooms", 0, 100)
+        except FormError as e:
+            flash(str(e), "error"); return redirect("/alerts/new")
+        cat = f.get("category") if f.get("category") in CAT_KEYS else ""
+        cur = f.get("currency") if f.get("currency") in ("USD", "ZWG") else ""
+        token = secrets.token_urlsafe(12)
+        ex("INSERT INTO alerts(token,name,phone,email,city,category,max_price,currency,min_rooms) VALUES(?,?,?,?,?,?,?,?,?)",
+           (token, sanitize_text(f.get("name", ""), 60), phone, email, string.capwords(clip(f.get("city"), 60)), cat,
+            max_price, cur, min_rooms))
+        return render_page("""
+        <div class="card" style="max-width:560px;margin:0 auto">
+          <h1>🔔 Alert created</h1>
+          <p>We'll let you know when a matching listing goes live —
+             {% if email and smtp_ok %}by email{% else %}by WhatsApp message from our team (sent in batches, so allow a little time){% endif %}.</p>
+          <p class="muted">Stop alerts any time: <a href="/alerts/off/{{ token }}">/alerts/off/{{ token }}</a></p>
+          <p><a class="btn" href="/">Back to browsing</a></p>
+        </div>
+        """, token=token, email=email)
+    a = request.args
+    return render_page("""
+    <div class="card" style="max-width:560px;margin:0 auto">
+      <h1>🔔 Listing alerts</h1>
+      <p class="muted">Tell us what you're looking for. We'll message you the moment a matching listing is approved.</p>
+      <form method="post">
+        <label>City (leave blank for anywhere)</label><input name="city" value="{{ a.city or '' }}" maxlength="60">
+        <label>Category</label>
+        <select name="category"><option value="">Any</option>
+          {% for k, label in categories %}<option value="{{ k }}" {{ 'selected' if a.category==k }}>{{ label }}</option>{% endfor %}</select>
+        <div class="row">
+          <div><label>Max price</label><input name="max_price" type="number" min="0" value="{{ a.max_price or '' }}"></div>
+          <div><label>Currency</label><select name="currency"><option value="">Any</option><option>USD</option><option>ZWG</option></select></div>
+          <div><label>Min rooms</label><input name="min_rooms" type="number" min="0" value="{{ a.rooms or '' }}"></div>
+        </div>
+        <label>Your name</label><input name="name" maxlength="60">
+        <label>WhatsApp number</label><input name="phone" placeholder="0771234567">
+        <label>Email (optional{% if smtp_ok %} — emailed instantly{% endif %})</label><input name="email" type="email">
+        <div style="margin-top:12px"><button class="btn">Create alert</button></div>
+      </form>
+    </div>
+    """, a=a, categories=CATEGORIES)
+
+
+@app.route("/alerts/off/<token>", methods=["GET","POST"])
+def alerts_off(token):
+    a = q("SELECT * FROM alerts WHERE token=?", (token,), one=True)
+    if not a: abort(404)
+    if request.method == "POST":
+        ex("UPDATE alerts SET active=0 WHERE id=?", (a["id"],))
+        flash("Alert stopped."); return redirect("/")
+    return render_page("""
+    <div class="card" style="max-width:480px;margin:0 auto"><h1>Stop this alert?</h1>
+      <p class="muted">{{ a.category or 'Any category' }} · {{ a.city or 'anywhere' }}{% if a.max_price %} · up to {{ a.max_price }}{% endif %}</p>
+      <form method="post"><button class="btn danger">Stop alerts</button></form></div>
+    """, a=a)
+
+
+@app.route("/admin/alerts")
+@admin_required
+def admin_alerts():
+    rows = q("""SELECT m.id mid, m.created_at, a.name, a.phone, a.email, l.id lid, l.title, l.city, l.price, l.currency, l.category
+                FROM alert_matches m JOIN alerts a ON a.id=m.alert_id JOIN listings l ON l.id=m.listing_id
+                WHERE m.notified=0 AND a.phone!='' ORDER BY m.id DESC LIMIT 200""")
+    n_active = q("SELECT COUNT(*) c FROM alerts WHERE active=1", one=True)["c"]
+    return render_page(tab_bar("admin", "/admin/alerts") + """
+    <h1>Alerts to send ({{ rows|length }})</h1>
+    <p class="muted">{{ n_active }} active alerts. {% if smtp_ok %}Email alerts go out automatically; this list is people who gave a phone number only.{% else %}Email isn't configured (set SMTP_* env vars), so send each by WhatsApp below.{% endif %}</p>
+    <div class="card" style="overflow-x:auto"><table>
+      <tr><th>Person</th><th>Listing</th><th></th></tr>
+      {% for r in rows %}<tr><td>{{ r.name or '—' }}<br><span class="muted">{{ r.phone }}</span></td>
+        <td><a href="/listing/{{ r.lid }}">{{ r.title }}</a><br><span class="muted">{{ r.city }} · {{ r.currency }} {{ r.price }}</span></td>
+        <td style="white-space:nowrap"><a class="btn wa sm" target="_blank" rel="noopener" href="https://wa.me/{{ wa_number(r.phone) }}?text={{ ('Hi ' ~ (r.name or '') ~ ', a new listing matches your alert on Accommodation Link: ' ~ r.title ~ ' (' ~ r.currency ~ ' ' ~ r.price ~ ') ' ~ request.url_root ~ 'listing/' ~ r.lid)|urlencode }}">💬 Send</a>
+          <form method="post" action="/admin/alerts/{{ r.mid }}/sent" class="inline"><button class="btn sm sec">Mark sent</button></form></td></tr>
+      {% else %}<tr><td colspan="3" class="muted">Nothing waiting.</td></tr>{% endfor %}
+    </table></div>
+    """, rows=rows, n_active=n_active)
+
+
+@app.route("/admin/alerts/<int:mid>/sent", methods=["POST"])
+@admin_required
+def admin_alert_sent(mid):
+    ex("UPDATE alert_matches SET notified=1 WHERE id=?", (mid,)); return redirect("/admin/alerts")
+
+
+# =============================================================
+# PASSWORD RESET (needs SMTP)
+# =============================================================
+import hashlib
+def _hash_token(t): return hashlib.sha256(t.encode()).hexdigest()
+
+@app.route("/forgot", methods=["GET","POST"])
+def forgot():
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        if smtp_configured() and valid_email(email) and rate_limit(f"forgot:{request.remote_addr}", 5, 3600) \
+                and rate_limit(f"forgotE:{email}", 3, 3600):
+            u = q("SELECT * FROM users WHERE email=? AND blacklisted=0", (email,), one=True)
+            if u:
+                tok = secrets.token_urlsafe(24)
+                ex("UPDATE users SET reset_token=?, reset_expires=datetime('now','+1 hour') WHERE id=?", (_hash_token(tok), u["id"]))
+                send_email(email, "Reset your Accommodation Link password",
+                           f"Open this link within 1 hour to choose a new password:\n{request.url_root}reset/{tok}\n\n"
+                           "If you didn't ask for this, ignore this email.")
+        flash("If that email is registered, a reset link is on its way.")
+        return redirect("/login")
+    return render_page("""
+    <div class="card" style="max-width:420px;margin:0 auto"><h1>Reset password</h1>
+      {% if smtp_ok %}<form method="post"><label>Your account email</label><input name="email" type="email" required>
+        <div style="margin-top:12px"><button class="btn">Send reset link</button></div></form>
+      {% else %}<p>Automatic reset isn't set up yet. <a target="_blank" rel="noopener" href="https://wa.me/{{ get_setting('whatsapp_support_number') }}">Message support on WhatsApp</a> and we'll help you.</p>{% endif %}
+    </div>
+    """)
+
+
+@app.route("/reset/<token>", methods=["GET","POST"])
+def reset_password(token):
+    u = q("SELECT * FROM users WHERE reset_token=? AND reset_expires > datetime('now')", (_hash_token(token),), one=True)
+    if not u:
+        flash("That reset link is invalid or has expired.", "error"); return redirect("/forgot")
+    if request.method == "POST":
+        pw = request.form.get("password", "")
+        if len(pw) < 8 or pw != request.form.get("password2", ""):
+            flash("Password must be at least 8 characters and match.", "error"); return redirect(f"/reset/{token}")
+        ex("UPDATE users SET password_hash=?, reset_token=NULL, reset_expires=NULL WHERE id=?", (generate_password_hash(pw), u["id"]))
+        flash("Password changed — please log in."); return redirect("/login")
+    return render_page("""
+    <div class="card" style="max-width:420px;margin:0 auto"><h1>Choose a new password</h1>
+      <form method="post"><label>New password (min 8)</label><input name="password" type="password" required minlength="8">
+        <label>Repeat</label><input name="password2" type="password" required minlength="8">
+        <div style="margin-top:12px"><button class="btn">Save password</button></div></form></div>
+    """)
+
+
+# =============================================================
+# ADMIN: boosts, reviews, insights, backups
+# =============================================================
+@app.route("/admin/boosts", methods=["GET","POST"])
+@admin_required
+def admin_boosts():
+    if request.method == "POST":
+        label = clip(request.form.get("label"), 40)
+        days, price = pint(request.form.get("days"), 1, 3650), pfloat(request.form.get("price_usd"), 0, 100000)
+        if not label or days is None or price is None:
+            flash("Enter a label, valid days and price.", "error"); return redirect("/admin/boosts")
+        bid = ex("INSERT INTO boost_plans(label,days,price_usd) VALUES(?,?,?)", (label, days, price))
+        audit("boost_plan_add", "boost_plans", bid, {"label": label, "days": days, "price": price})
+        flash("Added."); return redirect("/admin/boosts")
+    plans = q("SELECT * FROM boost_plans ORDER BY days")
+    live = q("SELECT COUNT(*) c FROM listings WHERE is_featured=1 AND status='active'", one=True)["c"]
+    return render_page(tab_bar("admin", "/admin/boosts") + """
+    <h1>Boost plans</h1><p class="muted">{{ live }} listing(s) currently featured. Owners buy boosts from their dashboard; approve the payment to switch it on.</p>
+    <div class="card"><table><tr><th>Label</th><th>Days</th><th>Price (USD)</th><th>Active</th><th></th></tr>
+      {% for p in plans %}<tr><td>{{ p.label }}</td><td>{{ p.days }}</td><td>{{ '%.2f'|format(p.price_usd) }}</td><td>{{ 'Yes' if p.active else 'No' }}</td>
+        <td><form method="post" action="/admin/boosts/{{ p.id }}/toggle"><button class="btn sm">{{ 'Deactivate' if p.active else 'Activate' }}</button></form></td></tr>{% endfor %}
+    </table></div>
+    <div class="card"><h2>Add plan</h2><form method="post" class="row">
+      <div><label>Label</label><input name="label" required></div><div><label>Days</label><input name="days" type="number" min="1" required></div>
+      <div><label>Price (USD)</label><input name="price_usd" type="number" step="0.01" min="0" required></div>
+      <div style="align-self:flex-end"><button class="btn">Add</button></div></form></div>
+    """, plans=plans, live=live)
+
+
+@app.route("/admin/boosts/<int:bid>/toggle", methods=["POST"])
+@admin_required
+def admin_boost_toggle(bid):
+    b = q("SELECT * FROM boost_plans WHERE id=?", (bid,), one=True)
+    if not b: abort(404)
+    ex("UPDATE boost_plans SET active=? WHERE id=?", (0 if b["active"] else 1, bid)); audit("boost_plan_toggle", "boost_plans", bid)
+    return redirect("/admin/boosts")
+
+
+@app.route("/admin/reviews")
+@admin_required
+def admin_reviews():
+    rows = q("SELECT r.*, l.title, u.full_name owner FROM reviews r LEFT JOIN listings l ON l.id=r.listing_id "
+             "LEFT JOIN users u ON u.id=r.owner_id ORDER BY r.id DESC LIMIT 200")
+    return render_page(tab_bar("admin", "/admin/reviews") + """
+    <h1>Reviews</h1><p class="muted">Reviews only come from tenants who enquired and received a reply. Remove abusive or fake ones.</p>
+    <div class="card" style="overflow-x:auto"><table><tr><th>When</th><th>Listing / owner</th><th>Rating</th><th>Review</th><th></th></tr>
+      {% for r in rows %}<tr><td>{{ r.created_at[:10] }}</td><td><a href="/listing/{{ r.listing_id }}">{{ r.title }}</a><br><span class="muted">{{ r.owner }}</span></td>
+        <td>{{ '★' * r.rating }}</td><td>{{ r.comment or '' }}<div class="muted">{{ r.reviewer_name }}{% if r.viewed %} · viewed in person{% endif %}</div></td>
+        <td><form method="post" action="/admin/reviews/{{ r.id }}/delete" onsubmit="return confirm('Delete review?')"><button class="btn sm danger">Delete</button></form></td></tr>
+      {% else %}<tr><td colspan="5" class="muted">No reviews yet.</td></tr>{% endfor %}
+    </table></div>
+    """, rows=rows)
+
+
+@app.route("/admin/reviews/<int:rid>/delete", methods=["POST"])
+@admin_required
+def admin_review_delete(rid):
+    ex("DELETE FROM reviews WHERE id=?", (rid,)); audit("review_delete", "reviews", rid)
+    return redirect("/admin/reviews")
+
+
+@app.route("/admin/insights")
+@admin_required
+def admin_insights():
+    d = {
+        "cities": q("SELECT city, COUNT(*) n, SUM(results=0) zero FROM search_log WHERE city IS NOT NULL AND created_at > datetime('now','-30 days') GROUP BY city ORDER BY n DESC LIMIT 10"),
+        "cats": q("SELECT category, COUNT(*) n, ROUND(AVG(max_price),0) budget FROM search_log WHERE category IS NOT NULL AND created_at > datetime('now','-30 days') GROUP BY category ORDER BY n DESC"),
+        "gaps": q("SELECT city, category, COUNT(*) n FROM search_log WHERE results=0 AND created_at > datetime('now','-30 days') GROUP BY city, category ORDER BY n DESC LIMIT 10"),
+        "signups": q("SELECT strftime('%Y-%W', created_at) wk, COUNT(*) n FROM users WHERE role!='admin' GROUP BY wk ORDER BY wk DESC LIMIT 8"),
+        "status": q("SELECT status, COUNT(*) n FROM listings GROUP BY status ORDER BY n DESC"),
+        "top": q("SELECT id, title, views, clicks FROM listings WHERE status='active' ORDER BY views+clicks*2 DESC LIMIT 10"),
+        "revenue": q("SELECT strftime('%Y-%m', verified_at) m, ROUND(SUM(amount),2) total, COUNT(*) n FROM payments WHERE status='verified' AND verified_at IS NOT NULL GROUP BY m ORDER BY m DESC LIMIT 6"),
+        "enq": q("SELECT COUNT(*) c FROM conversations WHERE created_at > datetime('now','-30 days')", one=True)["c"],
+        "searches": q("SELECT COUNT(*) c FROM search_log WHERE created_at > datetime('now','-30 days')", one=True)["c"],
+        "alerts": q("SELECT COUNT(*) c FROM alerts WHERE active=1", one=True)["c"],
+    }
+    return render_page(tab_bar("admin", "/admin/insights") + """
+    <h1>Insights <span class="muted">(last 30 days)</span></h1>
+    <div class="grid">
+      <div class="card"><b>{{ d.searches }}</b><div class="muted">filtered searches</div></div>
+      <div class="card"><b>{{ d.enq }}</b><div class="muted">tenant enquiries</div></div>
+      <div class="card"><b>{{ d.alerts }}</b><div class="muted">active alerts</div></div>
+    </div>
+    <div class="card"><h2>🔎 Demand gaps — searches with zero results</h2><p class="muted">Recruit owners here first.</p>
+      <table><tr><th>City</th><th>Category</th><th>Searches</th></tr>
+      {% for r in d.gaps %}<tr><td>{{ r.city or 'any' }}</td><td>{{ r.category or 'any' }}</td><td>{{ r.n }}</td></tr>{% else %}<tr><td colspan="3" class="muted">No gaps yet.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Most searched cities</h2><table><tr><th>City</th><th>Searches</th><th>With no results</th></tr>
+      {% for r in d.cities %}<tr><td>{{ r.city }}</td><td>{{ r.n }}</td><td>{{ r.zero }}</td></tr>{% else %}<tr><td colspan="3" class="muted">No data.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Categories &amp; typical budget</h2><table><tr><th>Category</th><th>Searches</th><th>Avg max price</th></tr>
+      {% for r in d.cats %}<tr><td>{{ r.category }}</td><td>{{ r.n }}</td><td>{{ r.budget or '—' }}</td></tr>{% else %}<tr><td colspan="3" class="muted">No data.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Top listings</h2><table><tr><th>Listing</th><th>Views</th><th>WhatsApp taps</th></tr>
+      {% for r in d.top %}<tr><td><a href="/listing/{{ r.id }}">{{ r.title }}</a></td><td>{{ r.views }}</td><td>{{ r.clicks }}</td></tr>{% else %}<tr><td colspan="3" class="muted">No data.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Sign-ups per week</h2><table>{% for r in d.signups %}<tr><td>{{ r.wk }}</td><td>{{ r.n }}</td></tr>{% else %}<tr><td class="muted">No data.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Verified revenue (USD)</h2><table>{% for r in d.revenue %}<tr><td>{{ r.m }}</td><td>${{ r.total }}</td><td class="muted">{{ r.n }} payment(s)</td></tr>{% else %}<tr><td class="muted">No payments yet.</td></tr>{% endfor %}</table></div>
+    <div class="card"><h2>Listings by status</h2><table>{% for r in d.status %}<tr><td>{{ r.status }}</td><td>{{ r.n }}</td></tr>{% endfor %}</table></div>
+    """, d=d)
+
+
+@app.route("/admin/backup", methods=["GET","POST"])
+@admin_required
+def admin_backup():
+    if request.method == "POST":
+        try:
+            name = make_backup(); audit("backup_create", "backup", None, {"file": name}); flash(f"Backup created: {name}")
+        except Exception as e:
+            flash(f"Backup failed: {e}", "error")
+        return redirect("/admin/backup")
+    return render_page(tab_bar("admin", "/admin/backup") + """
+    <h1>Database backups</h1>
+    <p class="muted">A backup is made automatically once a day and the newest {{ keep }} are kept in <code>{{ folder }}</code>.
+      <b>Download one regularly and store it off the server</b> — if the server disk is lost, so are on-server backups.
+      Uploaded photos/documents are not inside the .db file; snapshot the disk for those.</p>
+    <form method="post"><button class="btn">Create backup now</button></form>
+    <div class="card" style="margin-top:12px"><table><tr><th>File</th><th>Size</th><th></th></tr>
+      {% for b in backups %}<tr><td>{{ b.name }}</td><td>{{ b.size_kb }} KB</td><td><a class="btn sm" href="/admin/backup/{{ b.name }}">Download</a></td></tr>
+      {% else %}<tr><td colspan="3" class="muted">No backups yet.</td></tr>{% endfor %}</table></div>
+    """, backups=list_backups(), keep=pint(os.environ.get("BACKUP_KEEP"), 1, 365) or 7, folder=BACKUP_DIR)
+
+
+@app.route("/admin/backup/<name>")
+@admin_required
+def admin_backup_download(name):
+    if not re.fullmatch(r"al_\d{8}_\d{6}\.db", name): abort(404)
+    audit("backup_download", "backup", None, {"file": name})
+    return send_from_directory(BACKUP_DIR, name, as_attachment=True)
 
 
 # =============================================================
